@@ -62,6 +62,120 @@
     }
   }
 
+  // ===== URL checks =====
+  // Two-part endings where the real domain has three parts (e.g. bank.co.th)
+  const SECOND_LEVEL_SUFFIXES = [
+    "co.th", "ac.th", "go.th", "in.th", "or.th",
+    "co.uk", "org.uk", "ac.uk",
+    "com.au", "com.sg", "co.jp", "co.id", "com.my"
+  ];
+
+  // Brands often impersonated, with their real domains
+  const KNOWN_BRANDS = {
+    google: ["google.com", "google.co.th"],
+    paypal: ["paypal.com"],
+    microsoft: ["microsoft.com", "live.com", "office.com"],
+    apple: ["apple.com", "icloud.com"],
+    facebook: ["facebook.com"],
+    amazon: ["amazon.com"],
+    netflix: ["netflix.com"],
+    agoda: ["agoda.com"],
+    kasikorn: ["kasikornbank.com"],
+    kbank: ["kasikornbank.com"],
+    scb: ["scb.co.th"],
+    krungthai: ["krungthai.com"]
+  };
+
+  const URL_SHORTENERS = [
+    "bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly",
+    "is.gd", "buff.ly", "cutt.ly", "rebrand.ly", "shorturl.at"
+  ];
+
+  // The real ("registrable") domain is at the END of the hostname:
+  // google.com.cust-login.ie -> cust-login.ie
+  function registrableDomain(hostname) {
+    const parts = String(hostname || "").toLowerCase().split(".").filter(Boolean);
+    if (parts.length <= 2) return parts.join(".");
+    const lastTwo = parts.slice(-2).join(".");
+    if (SECOND_LEVEL_SUFFIXES.includes(lastTwo)) return parts.slice(-3).join(".");
+    return lastTwo;
+  }
+
+  function isIpAddress(hostname) {
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(":");
+  }
+
+  // A brand name appears in the hostname, but the real domain is not that brand's
+  function findLookalikeBrand(hostname) {
+    const host = String(hostname || "").toLowerCase();
+    const realDomain = registrableDomain(host);
+    for (const [brand, officialDomains] of Object.entries(KNOWN_BRANDS)) {
+      if (!host.includes(brand)) continue;
+      if (officialDomains.includes(realDomain)) continue;
+      return brand;
+    }
+    return null;
+  }
+
+  // Visible link text looks like a domain, but the link goes somewhere else
+  function countMismatchedLinks(links) {
+    let count = 0;
+    for (const a of links) {
+      const text = (a.textContent || "").trim().toLowerCase();
+      const shown = text.match(/([a-z0-9-]+\.)+[a-z]{2,}/);
+      if (!shown) continue;
+      let target;
+      try {
+        target = new URL(a.href, location.href).hostname;
+      } catch {
+        continue;
+      }
+      if (!target) continue;
+      if (registrableDomain(shown[0]) !== registrableDomain(target)) count++;
+    }
+    return count;
+  }
+
+  function collectUrlSignals() {
+    const hostname = (location.hostname || "").toLowerCase();
+    const fullUrl = location.href || "";
+
+    let links = [];
+    try {
+      links = Array.from(document.querySelectorAll("a[href]"));
+    } catch {
+      links = [];
+    }
+
+    const shortenedLinks = links.filter(a => {
+      try {
+        const h = new URL(a.href, location.href).hostname.toLowerCase();
+        return URL_SHORTENERS.includes(h);
+      } catch {
+        return false;
+      }
+    }).length;
+
+    const lookalikeBrand = findLookalikeBrand(hostname);
+
+    return {
+      hostname,
+      realDomain: registrableDomain(hostname),
+      isIpAddress: isIpAddress(hostname),
+      lookalikeBrand,
+      // Hyphens next to a brand name (e.g. google-search.com)
+      brandWithHyphen: !!lookalikeBrand && hostname.includes("-"),
+      // "xn--" = punycode, often used for look-alike characters
+      isPunycode: hostname.split(".").some(p => p.startsWith("xn--")),
+      tooManySubdomains: hostname.split(".").length >= 5,
+      // An "@" before the host hides the real destination
+      hasAtSymbol: /^[a-z]+:\/\/[^/]*@/i.test(fullUrl),
+      onShortener: URL_SHORTENERS.includes(hostname),
+      shortenedLinks,
+      mismatchedLinks: countMismatchedLinks(links)
+    };
+  }
+
   function keywordStats(textSample, list) {
     const hits = [];
     for (const k of list) {
@@ -118,9 +232,11 @@
     const formActionExternal = hasExternalFormAction();
 
     const suspiciousDownloadLinks = countSuspiciousDownloadLinks();
+    const url = collectUrlSignals();
 
     return {
       page: { hostname, protocol },
+      url,
       fields: {
         hasPasswordField,
         hasSensitiveInputs,
