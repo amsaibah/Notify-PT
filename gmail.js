@@ -311,18 +311,29 @@
     const key = JSON.stringify(status);
     if (key === lastStatus) return;
     lastStatus = key;
-    chrome.runtime.sendMessage({ type: "email_status", status }).catch?.(() => {});
+    try {
+      chrome.runtime.sendMessage({ type: "email_status", status }).catch(() => {});
+    } catch { /* extension reloaded */ }
+  }
+
+  // After the extension is reloaded or updated, this old copy of the script is cut
+  // off ("Extension context invalidated"): stop watching Gmail instead of erroring.
+  // Refreshing Gmail loads the new version.
+  function extensionAlive() {
+    try { return !!chrome.runtime?.id; } catch { return false; }
   }
 
   function scan() {
+    if (!extensionAlive()) { gmailObserver.disconnect(); return; }
     document.querySelectorAll("div[data-message-id], div[data-legacy-message-id]").forEach(processMessage);
     reportStatus();
   }
 
   let timer = null;
-  new MutationObserver(() => {
+  const gmailObserver = new MutationObserver(() => {
     clearTimeout(timer);
     timer = setTimeout(scan, 400);
-  }).observe(document.body, { childList: true, subtree: true });
+  });
+  gmailObserver.observe(document.body, { childList: true, subtree: true });
   scan();
 })();

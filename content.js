@@ -267,6 +267,7 @@
   let lastSentKey = "";
   let frameReportedSecrets = false;
   function sendSignals(force = false) {
+    if (!extensionAlive()) return stopWatching();
     try {
       const signals = collectSignals();
       if (!IS_TOP) {
@@ -292,10 +293,23 @@
         }
       });
     } catch (err) {
+      if (!extensionAlive()) return stopWatching(); // extension reloaded: not an error
       console.warn("Security content script error:", err);
     }
   }
   window.__notifyPtRescan = () => sendSignals(true);
+
+  // After the extension is reloaded or updated, scripts already running in open
+  // tabs are cut off from it ("Extension context invalidated"). Chrome clears
+  // chrome.runtime.id then; stop quietly. Refreshing the tab loads the new version.
+  function extensionAlive() {
+    try { return !!chrome.runtime?.id; } catch { return false; }
+  }
+  let pageObserver = null;
+  function stopWatching() {
+    pageObserver?.disconnect();
+    pageObserver = null;
+  }
 
   // ===== Pre-submit warning (the feature described in the README) =====
   function formAsksForSecrets(form) {
@@ -381,7 +395,7 @@
   function startObserver() {
     const startedAt = Date.now();
     let t = null;
-    const obs = new MutationObserver((mutations) => {
+    const obs = pageObserver = new MutationObserver((mutations) => {
       // Top page, first minute: rescan on any change (page still loading / rendering).
       // After that (and always in frames): only rescan when new inputs or forms appear,
       // so login forms revealed late are still caught without slowing busy pages.
