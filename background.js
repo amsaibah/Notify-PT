@@ -20,12 +20,15 @@ const NOTIFY_ICON_DATA_URL =
 // so it is kept in chrome.storage.local (this device only, not synced to Google).
 async function getConfig() {
   const prefs = await chrome.storage.sync.get({
-    geminiEnabled: false,
-    aiProxyEnabled: true,
+    geminiEnabled: true,
+    aiSource: "",
+    aiProxyEnabled: false,
     aiProxyUrl: "http://localhost:3000/scan"
   });
   const { aiProxyToken } = await chrome.storage.local.get({ aiProxyToken: "" });
-  return { ...prefs, aiProxyToken };
+  // Same rule as the popup: older installs with a proxy token keep using the proxy
+  const aiSource = prefs.aiSource || (prefs.aiProxyEnabled && aiProxyToken ? "proxy" : "builtin");
+  return { ...prefs, aiSource, aiProxyToken };
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
@@ -138,9 +141,10 @@ async function maybeNotify(tabId, hostname, assessment, lastWarnAt) {
 }
 
 async function callAiDetailed(summary) {
-  const { geminiEnabled, aiProxyEnabled, aiProxyUrl, aiProxyToken } = await getConfig();
+  const { geminiEnabled, aiSource, aiProxyUrl, aiProxyToken } = await getConfig();
   if (!geminiEnabled) return { text: null, error: "disabled" };
-  if (!aiProxyEnabled) return { text: null, error: "proxy_disabled" };
+  // The built-in Chrome model can't run in a service worker: the popup handles that source
+  if (aiSource !== "proxy") return { text: null, error: "builtin_source" };
 
   try {
     const text = await getSecurityRiskExplanation(summary, {
@@ -363,7 +367,7 @@ function handleEmailSignals(email) {
   });
 }
 
-const POPUP_MESSAGES = new Set(["GET_TAB_STATE", "REQUEST_GEMINI_ADVICE", "DISMISS_TAB"]);
+const POPUP_MESSAGES = new Set(["GET_TAB_STATE", "REQUEST_GEMINI_ADVICE", "DISMISS_TAB", "SAVE_AI_ADVICE"]);
 
 async function handlePopupMessage(msg) {
   const tabId = msg?.tabId;
@@ -378,6 +382,15 @@ async function handlePopupMessage(msg) {
       cur ? { ...cur, suppressUntil: Date.now() + DISMISS_MS } : null
     );
     return { ok: true, entry };
+  }
+
+  if (msg.type === "SAVE_AI_ADVICE") {
+    // Explanation written by Chrome's built-in model in the popup (already checked there
+    // with ai/aiSafety.js). Stored only if the tab is still on the same site.
+    const text = typeof msg.text === "string" ? msg.text.trim().slice(0, 1000) : "";
+    if (!text || typeof msg.hostname !== "string") return { ok: false, error: "bad_request" };
+    const saved = await saveAdvice(tabId, msg.hostname, text);
+    return { ok: true, entry: saved };
   }
 
   // REQUEST_GEMINI_ADVICE

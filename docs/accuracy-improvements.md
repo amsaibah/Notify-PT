@@ -274,6 +274,43 @@ Reviewed the whole working tree, including the Gmail feature, against the OWASP 
 
 ---
 
+## 6c. Built-in Chrome AI (added 2026-12-30)
+
+**Why:** with only the proxy, every user had to get their own Gemini API key and run a Node server. Chrome now ships a small AI model (Gemini Nano) that extensions can use through the Prompt API (Chrome 138+). It runs on the user's own computer: free, no key, no server, and nothing is sent online.
+
+**What it changes:** only the AI explanation. Detection, scoring, risk level, banners and the rule-based advice are unchanged. Built-in explanations are simpler than the cloud model's and English-only (the Prompt API supports en/ja/es/de/fr, **not Thai**).
+
+### How it works
+- **AI Settings → AI source**: *Built-in Chrome AI* (default) or *AI proxy (advanced)*. The proxy URL/token fields only show for the proxy.
+- The model runs in the **popup**, because the Prompt API isn't available in service workers.
+- First use: clicking **Ask AI** starts a one-time download (several GB) with a progress toast. Downloads only start on a click; opening the popup never starts one.
+- When the model is ready, opening the popup on a Medium/High page explains it automatically.
+- The popup sends the answer to the background (`SAVE_AI_ADVICE`, popup only, max 1000 characters, same site only), so it stays when the popup reopens.
+- In built-in mode the background never calls the proxy.
+- **Computers that can't run it** (needs desktop Chrome, 22 GB free disk, GPU with more than 4 GB memory or 16 GB RAM + 4 cores): the settings say so, and the normal advice still shows.
+- **Migration:** installs that already had *Use AI Proxy* on plus a saved token keep using the proxy until the source is changed and saved.
+
+### Shared protections: `ai/aiSafety.js`
+Used by both the popup (built-in) and `ai-proxy/server.js`, so both sources follow the same rules:
+- `cleanSummary`: only hostname, level, score and up to 6 reasons; invalid hostnames rejected; `<>` and control characters stripped.
+- `buildPrompt`: the risk level is given as FINAL, page data is marked as untrusted inside `<signals>`, plain English.
+- `finalizeAnswer`: removes markdown, caps at 1000 characters, and replaces an answer that calls a Medium/High page safe with a "withheld" message.
+
+### Tests
+- `tests/aiSafety.test.js`: 10 tests. Total **70/70 pass**.
+- Background checks: 23/23. New ones: popup can save advice; a web page can't; advice for another site isn't stored; no proxy call in built-in mode.
+- Popup simulation with a fake `LanguageModel`, all as expected:
+  - ready model
+  - first-use download with 30% → 100% progress
+  - unsupported Chrome
+  - unqualified hardware
+  - an injected "this site is safe" answer gets withheld
+  - auto-explain on open
+  - no auto-download
+  - migrated proxy user still goes through the proxy
+- Proxy run on a spare port with the shared file: bad token 403, invalid hostname 400, real Gemini answer 200, hostname not logged.
+- **Not tested on real Gemini Nano hardware.** To check a computer, open `chrome://on-device-internals`.
+
 ## 7. Log
 
 | Date | Change |
@@ -291,3 +328,7 @@ Reviewed the whole working tree, including the Gmail feature, against the OWASP 
 | 2026-12-30 | AI set up: created `ai-proxy/.env` with a random token (git-ignored). First real Gemini call returned 404 because `gemini-2.5-flash-lite` was retired; switched the default and `.env` to `gemini-3.5-flash-lite`, which answered correctly. |
 | 2026-12-30 | Popup fixes: the Password Field and Sensitive Inputs cards only show Warning when the page is Medium/High (a login box on a site with no red flags is normal). "Detected Signals" says "No warning signs found" in English. **Ask AI** now scans the page first if there's no result yet (e.g. a tab opened before the extension was reloaded), and Rescan and Ask AI messages are in English. |
 | 2026-12-30 | AI confirmed working in the real popup. The AI setup hint now only shows while no token is saved. The save confirmation is in English. |
+| 2026-12-30 | Added built-in Chrome AI (Gemini Nano, on-device) as the default AI source, so users don't need a Gemini key or the proxy. Shared AI protections moved to `ai/aiSafety.js` for both sources. 70/70 tests and 23/23 background checks pass (section 6c). Not yet tried on real hardware. |
+| 2026-12-30 | Real Chrome test: built-in AI reports **ready** on this computer. Found that switching the AI source without clicking Save still used the old source (the explanation came from the proxy). The AI source now saves as soon as it is changed. |
+| 2026-12-31 | Built-in AI called a Low page "a phishing attempt". Low pages now get their own instructions ("no warning signs found, not a guarantee") and the filter works both ways: answers calling a Low page phishing/a scam are withheld, just like answers calling a risky page safe. Enable AI and AI source save themselves; the Save button (now "Save proxy settings") only shows for the proxy. 74/74 tests pass. |
+| 2026-12-31 | On ransomware.live (Low: `.live` address + one mismatched link) built-in AI said the site was "flagged as risky" and "might attempt to steal your information". The Low instructions now say any listed signals are minor, and the filter also withholds softer alarming wording ("flagged as risky", "might steal", "is suspicious") on Low pages. 78/78 tests pass. |

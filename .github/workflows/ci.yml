@@ -20,7 +20,7 @@ jobs:
           node-version: 24
 
       - name: Syntax check extension files
-        run: for f in background.js content.js gmail.js popup/popup.js ai/geminiClient.js rules/*.js ai-proxy/server.js; do node --check "$f"; done
+        run: for f in background.js content.js gmail.js popup/popup.js ai/geminiClient.js ai/aiSafety.js rules/*.js ai-proxy/server.js; do node --check "$f"; done
 
       - name: Unit tests
         run: npm test

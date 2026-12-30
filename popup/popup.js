@@ -1,19 +1,98 @@
+import { cleanSummary, buildPrompt, finalizeAnswer } from "../ai/aiSafety.js";
+
 (() => {
-  // Preferences sync; the proxy token is a secret and stays on this device (storage.local)
+  // Preferences sync; the proxy token is a secret and stays on this device (storage.local).
+  // AI source: "builtin" = Chrome's on-device model (default, free, private),
+  //            "proxy"   = the optional ai-proxy server with the user's own Gemini key.
   async function getConfig() {
     const prefs = await chrome.storage.sync.get({
-      geminiEnabled: false,
-      aiProxyEnabled: true,
+      geminiEnabled: true,
+      aiSource: "",
+      aiProxyEnabled: false,
       aiProxyUrl: "http://localhost:3000/scan"
     });
     const { aiProxyToken } = await chrome.storage.local.get({ aiProxyToken: "" });
-    return { ...prefs, aiProxyToken };
+    // Installs set up before the source choice existed keep using their proxy
+    const aiSource = prefs.aiSource || (prefs.aiProxyEnabled && aiProxyToken ? "proxy" : "builtin");
+    return { ...prefs, aiSource, aiProxyToken };
   }
 
   async function setConfig(next) {
     const { aiProxyToken, ...prefs } = next;
-    await chrome.storage.sync.set(prefs);
+    await chrome.storage.sync.set({ ...prefs, aiProxyEnabled: prefs.aiSource === "proxy" });
     await chrome.storage.local.set({ aiProxyToken: aiProxyToken || "" });
+  }
+
+  // ===== Chrome's built-in AI (Prompt API, Gemini Nano on this device) =====
+  // Only English is supported for output today (Chrome also supports ja/es/de/fr; not Thai).
+  const LM_OPTS = {
+    expectedInputs: [{ type: "text", languages: ["en"] }],
+    expectedOutputs: [{ type: "text", languages: ["en"] }]
+  };
+
+  async function builtinAvailability() {
+    if (typeof LanguageModel === "undefined") return "unsupported";
+    try {
+      return await LanguageModel.availability(LM_OPTS);
+    } catch {
+      return "unavailable";
+    }
+  }
+
+  const BUILTIN_STATUS = {
+    unsupported: "Built-in AI needs desktop Chrome 138 or newer. Use the AI proxy instead, or rely on the risk level and advice above.",
+    unavailable: "Built-in AI isn't available on this device. It needs 22 GB of free disk space and a graphics card with more than 4 GB of memory (or 16 GB RAM and 4+ CPU cores).",
+    downloadable: "Built-in AI: needs a one-time model download (several GB). Click Ask AI to start it.",
+    downloading: "Built-in AI: downloading the model...",
+    available: "Built-in AI: ready. It runs on this device, so nothing is sent online."
+  };
+
+  /**
+   * Explain a scan result with the on-device model.
+   * interactive=false (automatic use) never starts a model download.
+   * Returns the text, or null (with a toast when interactive).
+   */
+  async function builtinExplain(entry, { interactive }) {
+    const avail = await builtinAvailability();
+    if (avail === "unsupported" || avail === "unavailable") {
+      if (interactive) showToast(BUILTIN_STATUS[avail], 5200);
+      return null;
+    }
+    if (!interactive && avail !== "available") return null;
+
+    const summary = cleanSummary({
+      hostname: entry?.hostname,
+      level: entry?.assessment?.level,
+      score: entry?.assessment?.score,
+      reasons: entry?.assessment?.reasons
+    });
+    if (!summary) return null;
+
+    let session;
+    try {
+      session = await LanguageModel.create({
+        ...LM_OPTS,
+        monitor(m) {
+          m.addEventListener("downloadprogress", (e) => {
+            showToast(`Downloading Chrome's AI model (one time)... ${Math.round(e.loaded * 100)}%`, 0);
+          });
+        }
+      });
+    } catch (err) {
+      if (interactive) {
+        showToast(err?.name === "NotAllowedError"
+          ? "Click Ask AI again to start the AI model download."
+          : `Built-in AI couldn't start: ${String(err?.message || err).slice(0, 100)}`, 4200);
+      }
+      return null;
+    }
+    try {
+      if (interactive) showToast("Asking Chrome's built-in AI...", 0);
+      const out = await session.prompt(buildPrompt(summary), { signal: AbortSignal.timeout(60000) });
+      return finalizeAnswer(summary.level, out) || null;
+    } finally {
+      session.destroy?.();
+    }
   }
 
   async function getActiveTabId() {
@@ -57,8 +136,20 @@
   }
 
   // The setup hint is only useful until a token has been saved
-  function updateSetupHint(token) {
-    $("settingsHint")?.classList.toggle("hidden", !!token);
+  // The proxy setup hint is only useful while using the proxy without a saved token
+  function updateSetupHint(token, source = $("aiSource")?.value) {
+    $("settingsHint")?.classList.toggle("hidden", source !== "proxy" || !!token);
+  }
+
+  async function updateSourceUI(source, token) {
+    $("proxySettings")?.classList.toggle("hidden", source !== "proxy");
+    // Source and Enable AI save themselves; Save is only for the proxy URL and token
+    $("btnSaveGemini")?.classList.toggle("hidden", source !== "proxy");
+    updateSetupHint(token, source);
+    const status = $("aiStatus");
+    if (!status) return;
+    status.textContent = source === "builtin" ? BUILTIN_STATUS[await builtinAvailability()] || "" : "";
+    status.classList.toggle("hidden", source !== "builtin");
   }
 
   function isRestrictedUrl(url) {
@@ -385,10 +476,34 @@
     try {
       const cfg = await getConfig();
       if ($("geminiEnabled")) $("geminiEnabled").checked = !!cfg.geminiEnabled;
-      if ($("aiProxyEnabled")) $("aiProxyEnabled").checked = cfg.aiProxyEnabled !== false;
+      if ($("aiSource")) $("aiSource").value = cfg.aiSource;
       if ($("aiProxyUrl")) $("aiProxyUrl").value = cfg.aiProxyUrl || "http://localhost:3000/scan";
       if ($("aiProxyToken")) $("aiProxyToken").value = cfg.aiProxyToken || "";
-      updateSetupHint(cfg.aiProxyToken);
+      await updateSourceUI(cfg.aiSource, cfg.aiProxyToken);
+      $("geminiEnabled")?.addEventListener("change", async () => {
+        const on = !!$("geminiEnabled").checked;
+        await chrome.storage.sync.set({ geminiEnabled: on });
+        showToast(on ? "AI explanations on" : "AI explanations off", 1800);
+      });
+
+      // Switching the source takes effect at once (no need to click Save); Ask AI
+      // always uses the source that is shown
+      $("aiSource")?.addEventListener("change", async () => {
+        const aiSource = $("aiSource").value === "proxy" ? "proxy" : "builtin";
+        await chrome.storage.sync.set({ aiSource, aiProxyEnabled: aiSource === "proxy" });
+        await updateSourceUI(aiSource, $("aiProxyToken")?.value);
+        showToast(aiSource === "proxy" ? "AI source: AI proxy" : "AI source: built-in Chrome AI", 1800);
+      });
+
+      // Risky page without an explanation yet: let the on-device model explain it
+      // automatically (only if the model is already downloaded; never starts a download).
+      const current = await getLatestEntryFromBackground(tabId);
+      const lvl = current?.assessment?.level;
+      if (cfg.geminiEnabled && cfg.aiSource === "builtin" && (lvl === "high" || lvl === "medium") && !current.geminiAdvice) {
+        builtinExplain(current, { interactive: false })
+          .then(text => text && saveAndShowAdvice(current, text))
+          .catch(() => {});
+      }
     } catch {
       // ignore
     }
@@ -431,7 +546,42 @@
       return null;
     }
 
+    // Store the explanation in the background (so it stays when the popup reopens) and show it
+    async function saveAndShowAdvice(entry, text) {
+      const res = await chrome.runtime.sendMessage({ type: "SAVE_AI_ADVICE", tabId, hostname: entry.hostname, text });
+      render(res?.entry || { ...entry, geminiAdvice: text });
+    }
+
+    async function askBuiltin() {
+      let entry = await getLatestEntryFromBackground(tabId);
+      if (!entry?.assessment) {
+        showToast("No scan result yet. Scanning this page first...", 0);
+        entry = await rescanTab();
+        if (!entry) {
+          showToast("Couldn't scan this page. Refresh the page and try again.", 4200);
+          return;
+        }
+        render(entry);
+      }
+      const text = await builtinExplain(entry, { interactive: true });
+      if (!text) {
+        $("aiStatus") && (await updateSourceUI("builtin", $("aiProxyToken")?.value));
+        if ($("toast")?.textContent.startsWith("Asking")) showToast("Built-in AI didn't return an answer.", 3200);
+        return;
+      }
+      await saveAndShowAdvice(entry, text);
+      await updateSourceUI("builtin", $("aiProxyToken")?.value);
+      showToast("AI explanation added", 2200);
+    }
+
     async function askAi() {
+      const cfg = await getConfig();
+      if (!cfg.geminiEnabled) {
+        showToast("AI is off: tick Enable AI in AI Settings.", 4200);
+        return;
+      }
+      if (cfg.aiSource === "builtin") return askBuiltin();
+
       showToast("Asking AI...", 0);
       let res = await chrome.runtime.sendMessage({ type: "REQUEST_GEMINI_ADVICE", tabId });
 
@@ -456,7 +606,7 @@
       } else if (res.error === "no_ai_response") {
         const details = String(res.details || "").trim();
         showToast(details === "disabled"
-          ? "AI is off: tick Enable AI in AI Settings and click Save."
+          ? "AI is off: tick Enable AI in AI Settings."
           : details
             ? `AI failed: ${details.slice(0, 120)}`
             : "AI didn't answer. Check ai-proxy is running and the key in .env is valid.", 4200);
@@ -487,23 +637,23 @@
     $("btnSaveGemini")?.addEventListener("click", async () => {
       try {
         const enabled = !!$("geminiEnabled")?.checked;
-        const proxyEnabled = !!$("aiProxyEnabled")?.checked;
+        const aiSource = $("aiSource")?.value === "proxy" ? "proxy" : "builtin";
         const proxyUrl = String($("aiProxyUrl")?.value || "").trim() || "http://localhost:3000/scan";
         const proxyToken = String($("aiProxyToken")?.value || "").trim();
-        if (!isSafeProxyUrl(proxyUrl)) {
+        if (aiSource === "proxy" && !isSafeProxyUrl(proxyUrl)) {
           showToast("Proxy URL must be https:// or http://localhost", 4200);
           return;
         }
         await setConfig({
           geminiEnabled: enabled,
-          aiProxyEnabled: proxyEnabled,
+          aiSource,
           aiProxyUrl: proxyUrl,
           aiProxyToken: proxyToken
         });
-        updateSetupHint(proxyToken);
+        await updateSourceUI(aiSource, proxyToken);
         showToast("AI settings saved");
       } catch {
-        showToast("บันทึกไม่สำเร็จ");
+        showToast("Couldn't save the settings");
       }
     });
 
