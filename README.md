@@ -39,15 +39,17 @@ Notify-PT analyzes web pages as users browse, evaluating structural signals, URL
 4. Click **Load unpacked** and select the cloned project folder
 5. The extension icon should now appear in your browser toolbar
 
-## Team
+## Credits
 
-This project was built as part of the **BU Cyber Fortress Challenge**, where it placed 1st.
+Notify-PT began as a team project for the **BU Cyber Fortress Challenge**, where it placed 1st. The original version was built by:
 
 - Fatematus Shaheba
 - Worakamon Srireangmas
 - Areeya Buranthai
 - Phatchara Thaiyanant
 
+Since the competition, the project has been maintained and largely rewritten by **Fatematus Shaheba**. That work includes the detection engine (URL and page checks, scoring), Gmail email checks, built-in Chrome AI explanations, security hardening, tests and CI. Parts of the original popup and AI-proxy code are still in use.
+
 ## License
 
-This project was built for educational and competition purposes.
+Released under the [MIT License](LICENSE).

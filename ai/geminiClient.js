@@ -2,8 +2,26 @@
 // Extension → Your Server → Gemini
 
 const DEFAULT_AI_PROXY_URL = "http://localhost:3000/scan";
-const DEFAULT_EXTENSION_TOKEN = "blue-team-ploy";
 const MAX_PAYLOAD_CHARS = 3500;
+
+/**
+ * Only send data to HTTPS, or to plain HTTP on this computer (the local ai-proxy).
+ * Prevents visited hostnames being sent unencrypted to a remote server.
+ */
+export function isSafeProxyUrl(raw) {
+  let u;
+  try {
+    u = new URL(String(raw || ""));
+  } catch {
+    return false;
+  }
+  if (u.username || u.password) return false;
+  if (u.protocol === "https:") return true;
+  if (u.protocol === "http:") {
+    return ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  }
+  return false;
+}
 
 function looksLikeHtml(s) {
   const t = String(s ?? "");
@@ -72,13 +90,20 @@ export async function getSecurityRiskExplanation(summary, signal) {
   // - old: (summary, signal)
   // - new: (summary, { signal, proxyUrl, extensionToken })
   let proxyUrl = DEFAULT_AI_PROXY_URL;
-  let extensionToken = DEFAULT_EXTENSION_TOKEN;
+  let extensionToken = "";
   let abortSignal = signal;
 
   if (signal && typeof signal === "object" && ("proxyUrl" in signal || "extensionToken" in signal || "signal" in signal)) {
     proxyUrl = signal.proxyUrl || DEFAULT_AI_PROXY_URL;
-    extensionToken = signal.extensionToken || DEFAULT_EXTENSION_TOKEN;
+    extensionToken = signal.extensionToken || "";
     abortSignal = signal.signal;
+  }
+
+  if (!isSafeProxyUrl(proxyUrl)) {
+    throw new Error("proxy_url_not_allowed: use https:// or http://localhost");
+  }
+  if (!extensionToken) {
+    throw new Error("missing_token: paste PROXY_TOKEN from ai-proxy/.env into AI Settings");
   }
 
   const sanitized = sanitizeSummary(summary);

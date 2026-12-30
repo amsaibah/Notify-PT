@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history so the secret scan checks every commit
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Syntax check extension files
+        run: for f in background.js content.js gmail.js popup/popup.js ai/geminiClient.js ai/aiSafety.js rules/*.js ai-proxy/server.js; do node --check "$f"; done
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Install proxy dependencies (from lockfile)
+        working-directory: ai-proxy
+        run: npm ci
+
+      - name: Dependency audit (fail on high or critical)
+        working-directory: ai-proxy
+        run: npm audit --audit-level=high
+
+      - name: Secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

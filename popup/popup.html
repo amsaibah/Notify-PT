@@ -29,12 +29,12 @@
   <div id="advice" class="advice"></div>
 
   <div id="aiAdviceWrap" class="aiAdvice hidden">
-    <div class="sectionTitle">AI Risk Explanation</div>
+    <div class="sectionTitle">AI Risk Explanation <span class="label">(can be wrong: the risk level above decides)</span></div>
     <div id="aiAdvice" class="advice"></div>
   </div>
 
   <details class="settings" id="aiSettings">
-    <summary>AI Settings (via AI Proxy)</summary>
+    <summary>AI Settings</summary>
     <div class="settingsBody">
 
       <label class="settingRow">
@@ -43,27 +43,34 @@
       </label>
 
       <label class="settingRow">
-        <input type="checkbox" id="aiProxyEnabled" />
-        <span>Use AI Proxy (read key from .env)</span>
+        <span class="settingLabel">AI source</span>
+        <select id="aiSource">
+          <option value="builtin">Built-in Chrome AI (on this device, free)</option>
+          <option value="proxy">AI proxy (advanced, your own Gemini key)</option>
+        </select>
       </label>
 
-      <label class="settingRow">
-        <span class="settingLabel">Proxy URL</span>
-        <input type="text" id="aiProxyUrl" placeholder="http://localhost:3000/scan" autocomplete="off" />
-      </label>
+      <div id="aiStatus" class="settingsHint"></div>
 
-      <label class="settingRow">
-        <span class="settingLabel">Token</span>
-        <input type="password" id="aiProxyToken" placeholder="blue-team-ploy" autocomplete="off" />
-      </label>
+      <div id="proxySettings">
+        <label class="settingRow">
+          <span class="settingLabel">Proxy URL</span>
+          <input type="text" id="aiProxyUrl" placeholder="http://localhost:3000/scan" autocomplete="off" />
+        </label>
+
+        <label class="settingRow">
+          <span class="settingLabel">Token</span>
+          <input type="password" id="aiProxyToken" placeholder="PROXY_TOKEN from ai-proxy/.env" autocomplete="off" />
+        </label>
+      </div>
 
       <div class="row" style="margin-top: 8px;">
-        <button class="btn" id="btnSaveGemini" type="button">Save</button>
+        <button class="btn" id="btnSaveGemini" type="button">Save proxy settings</button>
         <button class="btn primary" id="btnAskAI" type="button">Ask AI</button>
       </div>
 
-      <div class="settingsHint">
-        Run `npm run start` inside the `ai-proxy` folder and set `GEMINI_API_KEY` in `.env`
+      <div class="settingsHint" id="settingsHint">
+        Run `npm run start` inside the `ai-proxy` folder. Set `GEMINI_API_KEY` and `PROXY_TOKEN` in `ai-proxy/.env`, then paste the same token here.
       </div>
 
     </div>
@@ -83,6 +90,6 @@
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="popup.js"></script>
+  <script type="module" src="popup.js"></script>
 </body>
 </html>
