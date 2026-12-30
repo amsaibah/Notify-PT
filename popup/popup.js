@@ -408,7 +408,7 @@ import { cleanSummary, buildPrompt, finalizeAnswer } from "../ai/aiSafety.js";
     const s = entry?.signalsSummary || {};
 
     const lines = [];
-    lines.push("AI Blue Team – รายงานสรุปความปลอดภัย");
+    lines.push("Notify-PT – รายงานสรุปความปลอดภัย");
     lines.push(`ไซต์: ${hostname}`);
     lines.push(`ความเสี่ยง: ${toThaiLevel(level)} (${String(level).toUpperCase()})`);
     lines.push(`คะแนน: ${score}`);
