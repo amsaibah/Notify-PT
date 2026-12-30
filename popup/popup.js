@@ -189,12 +189,6 @@ import { cleanSummary, buildPrompt, finalizeAnswer } from "../ai/aiSafety.js";
     return "Unknown";
   }
 
-  function toThaiLevel(level) {
-    if (level === "high") return "สูง";
-    if (level === "medium") return "ปานกลาง";
-    if (level === "low") return "ต่ำ";
-    return "ไม่ทราบ";
-  }
 
   function defaultAdvice(level, summary) {
     const lines = [];
@@ -408,29 +402,30 @@ import { cleanSummary, buildPrompt, finalizeAnswer } from "../ai/aiSafety.js";
     const s = entry?.signalsSummary || {};
 
     const lines = [];
-    lines.push("Notify-PT – รายงานสรุปความปลอดภัย");
-    lines.push(`ไซต์: ${hostname}`);
-    lines.push(`ความเสี่ยง: ${toThaiLevel(level)} (${String(level).toUpperCase()})`);
-    lines.push(`คะแนน: ${score}`);
-    lines.push(`อัปเดต: ${updatedAt}`);
+    const found = (v) => (v ? "found" : "not found");
+    lines.push("Notify-PT security report");
+    lines.push(`Site: ${hostname}`);
+    lines.push(`Risk: ${toEnglishLevel(level)}`);
+    lines.push(`Score: ${score}`);
+    lines.push(`Updated: ${updatedAt}`);
     lines.push("");
-    lines.push("สรุปเช็ค:");
-    lines.push(`- โปรโตคอล: ${s?.page?.protocol || "—"}`);
-    lines.push(`- ช่องรหัสผ่าน: ${s?.fields?.hasPasswordField ? "พบ" : "ไม่พบ"}`);
-    lines.push(`- ฟอร์มข้อมูลสำคัญ: ${s?.fields?.hasSensitiveInputs ? "พบ" : "ไม่พบ"}`);
-    lines.push(`- ฟอร์มส่งออกนอกโดเมน: ${s?.fields?.formActionExternal ? "พบ" : "ไม่พบ"}`);
-    lines.push(`- คำเร่งด่วน/ข่มขู่: ${Number(s?.keywords?.totalKeywordHits || 0)}`);
-    lines.push(`- ลิงก์ดาวน์โหลดเสี่ยง: ${Number(s?.downloads?.suspiciousDownloadLinks || 0)}`);
+    lines.push("Checks:");
+    lines.push(`- Protocol: ${s?.page?.protocol || "—"}`);
+    lines.push(`- Password field: ${found(s?.fields?.hasPasswordField)}`);
+    lines.push(`- Sensitive inputs: ${found(s?.fields?.hasSensitiveInputs)}`);
+    lines.push(`- Form sends data to another site: ${found(s?.fields?.formActionExternal)}`);
+    lines.push(`- Threat/urgency phrases: ${Number(s?.keywords?.totalKeywordHits || 0)}`);
+    lines.push(`- Risky download links: ${Number(s?.downloads?.suspiciousDownloadLinks || 0)}`);
     lines.push("");
-    lines.push("สัญญาณที่ตรวจพบ:");
+    lines.push("Detected signals:");
     if (reasons.length === 0) {
-      lines.push("- (ไม่มี)");
+      lines.push("- None");
     } else {
       reasons.slice(0, 10).forEach(r => lines.push(`- ${r}`));
     }
     if (entry?.geminiAdvice) {
       lines.push("");
-      lines.push("AI อธิบายความเสี่ยง:");
+      lines.push("AI explanation:");
       lines.push(entry.geminiAdvice);
     }
     return lines.join("\n");
@@ -511,7 +506,7 @@ import { cleanSummary, buildPrompt, finalizeAnswer } from "../ai/aiSafety.js";
     $("btnDismiss")?.addEventListener("click", async () => {
       const entry = await dismissForTab(tabId);
       render(entry || await getLatestEntryFromBackground(tabId));
-      showToast("ปิดการเตือน 10 นาทีแล้ว");
+      showToast("Warnings paused on this tab for 10 minutes");
     });
 
     $("btnContinue")?.addEventListener("click", () => window.close());
@@ -669,7 +664,7 @@ import { cleanSummary, buildPrompt, finalizeAnswer } from "../ai/aiSafety.js";
       const entry = await getLatestEntryFromBackground(tabId);
       const report = buildReport(entry);
       const ok = await copyToClipboard(report);
-      showToast(ok ? "คัดลอกรายงานแล้ว" : "คัดลอกไม่สำเร็จ");
+      showToast(ok ? "Report copied" : "Couldn't copy the report");
     });
   }
 
