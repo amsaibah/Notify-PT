@@ -6,27 +6,42 @@ An AI-based cybersecurity browser extension that performs real-time risk analysi
 
 ## Overview
 
-Notify-PT analyzes web pages as users browse, evaluating structural signals, URL anomalies, and known phishing-related patterns to flag suspicious sites in real time. When a page is identified as high-risk — particularly right before a user is about to submit a login form — the extension issues a pre-emptive warning, giving users a chance to stop and verify the site before their credentials are compromised.
+Notify-PT analyzes web pages and Gmail messages as you browse. It checks the address, the page and what the page asks for, then flags phishing before you hand over your password or other sensitive details. Detection runs locally in your browser with clear, rule-based reasons. Optional AI explanations describe the risk in plain English.
 
 ## Features
 
-- **Real-time page analysis** — evaluates web pages as they load, without requiring manual scans
-- **URL anomaly detection** — flags suspicious domain patterns, typosquatting, and other URL-based red flags
-- **Structural signal analysis** — inspects page structure for common phishing page characteristics
-- **Pre-emptive credential warnings** — alerts users before they submit sensitive information on a flagged page
-- **Lightweight, browser-native experience** — built directly on Chrome Extension APIs with no heavy external dependencies
+- **Look-alike domain detection.** Catches misspellings (`paypa1.com`), look-alike characters (punycode), brand names on someone else's domain (`paypal-secure-login.xyz`), `@` tricks, IP addresses, link shorteners, risky domain endings and phishing pages on free hosting.
+- **Fewer false alarms.** A page is only marked risky when there's a reason to distrust it *and* it asks for secrets. A normal login page on a real site stays Low.
+- **Login forms everywhere.** Finds password and sensitive fields, including disguised ones and those inside iframes or shadow DOM.
+- **Warnings before you submit.** Alerts you when you focus or submit a password field on a risky page.
+- **Gmail email checks.** A banner on each email shows:
+  - SPF, DKIM and DMARC results
+  - a display name that doesn't match the sender's domain
+  - free-mail accounts pretending to be brands
+  - Reply-To and Return-Path mismatches
+  - suspicious links
+  - fake "verified" banners
+- **AI explanations (optional):**
+  - **Built-in Chrome AI** (default): runs on your device with Gemini Nano. Free, no API key, nothing sent online.
+  - **AI proxy** (advanced): your own Gemini API key through a small local server in `ai-proxy/`.
+  - **Safety rules for both:** the rule-based risk level always decides. AI answers that contradict it are withheld.
+- **Privacy and security.** No browsing data leaves your computer unless you turn on the AI proxy. Built with minimal permissions, strict message checks and a locked-down proxy.
 
 ## Tech Stack
 
-- JavaScript
-- Chrome Extension APIs (Manifest V3)
+- JavaScript (ES modules), Chrome Extension APIs (Manifest V3)
+- Chrome Prompt API (built-in Gemini Nano) for on-device AI explanations
+- Optional Node.js + Express proxy for Gemini
+- Node's built-in test runner, plus GitHub Actions CI and Dependabot
 
 ## How It Works
 
-1. The extension monitors pages as they load in the browser.
-2. It evaluates a combination of structural and URL-based signals to calculate a risk score for the page.
-3. If a page crosses the risk threshold, Notify-PT displays a warning to the user.
-4. If the user attempts to submit a form (e.g., a login page) on a flagged site, an additional pre-emptive alert is triggered before submission goes through.
+1. A content script collects signals from each page (address, forms, links, wording) and sends them to the background service worker.
+2. The background scores them. Risk needs both a reason to distrust the site and a request for secrets. Medium starts at 3 points and High at 7.
+3. The toolbar badge shows the level. The popup lists the reasons and the recommended actions.
+4. On a risky page, Notify-PT warns you before you type or submit a password.
+5. In Gmail, it reads each open email's authentication results (from "Show original") and links, then shows a banner with what it found.
+6. If AI is on, the popup asks Chrome's built-in model, or your proxy, to explain the result in plain English.
 
 ## Installation (Developer Mode)
 
@@ -38,6 +53,18 @@ Notify-PT analyzes web pages as users browse, evaluating structural signals, URL
 3. Enable **Developer mode** (toggle in the top-right corner)
 4. Click **Load unpacked** and select the cloned project folder
 5. The extension icon should now appear in your browser toolbar
+
+**AI explanations (optional):** open the popup, then **AI Settings**.
+- **Built-in Chrome AI** needs desktop Chrome 138 or newer, about 22 GB of free disk space, and either a GPU with more than 4 GB of memory or 16 GB of RAM with 4+ CPU cores. The first **Ask AI** downloads the model once.
+- To use your own Gemini key instead, see `ai-proxy/.env.example`: copy it to `.env`, add your key and a random token, run `npm install` and `npm start` in `ai-proxy/`, then choose **AI proxy** and paste the token in the popup.
+
+## Development
+
+```bash
+npm test   # runs the unit tests in tests/
+```
+
+Change history and design notes: [docs/accuracy-improvements.md](docs/accuracy-improvements.md).
 
 ## Credits
 

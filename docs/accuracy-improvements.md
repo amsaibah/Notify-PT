@@ -13,28 +13,11 @@ Make Notify-PT's phishing detection more accurate:
 
 ---
 
-## 2. Branch setup
+## 2. Status
 
-| Item | Value |
-|---|---|
-| Working branch | `accuracy-improvements` |
-| Based on | `origin/dev` (commit `f7b25df`, "Initialize README with project details and installation") |
-| Pull request target | `dev` |
-| Status | **Not committed yet.** All changes are local only. |
-
-**History**
-- The branch was first created from `main` (commit `563f6e6`).
-- On 2026-12-30 it was moved onto `dev`, as requested. The uncommitted files were kept exactly as they were.
-- `main` has two commits that aren't in `dev`:
-  - `e262a95`, "Add URL phishing checks" (changed `content.js`)
-  - `563f6e6`, "Add URL checks to phishing rules" (changed `rules/phishingRules.js`)
-
-  The new versions of those two files replace that code, so those commits are effectively included in this work.
-- The branch currently tracks `origin/dev`. When pushing, use `git push -u origin accuracy-improvements`. A plain `git push` would send it to `dev`.
-
-**Backups made before moving the branch**
-- Git stash: `accuracy-improvements WIP (before rebase onto dev)` (view it with `git stash list`)
-- File copy: `C:\Users\Saheba\AppData\Local\Temp\claude\s\136123559175\scratchpad\backup` (temporary; may be cleared on reboot)
+- Developed on the `accuracy-improvements` branch, based on `dev`.
+- Merged into `dev` in PR #2 and released to `main` in PR #3 (2026-12-31).
+- The earlier URL-check commits on `main` (`e262a95`, `563f6e6`) are included in improved form in `rules/urlChecks.js` and `rules/phishingRules.js`.
 
 ---
 
@@ -316,7 +299,7 @@ Used by both the popup (built-in) and `ai-proxy/server.js`, so both sources foll
 | Date | Change |
 |---|---|
 | 2026-12-30 | Changes from an earlier Claude session found uncommitted on the branch and reviewed. 30/30 tests pass. |
-| 2026-12-30 | Branch moved from `main` onto `dev`. Uncommitted work kept unchanged; backups saved (stash and file copy). |
+| 2026-12-30 | Branch moved from `main` onto `dev`. Uncommitted work kept unchanged. |
 | 2026-12-30 | Created `docs/` and this work log. |
 | 2026-12-30 | Security review of the whole codebase. 9 findings recorded in section 6. |
 | 2026-12-30 | All 9 security findings fixed (details in section 6). 39/39 tests pass, plus the background and proxy checks. |
@@ -332,3 +315,5 @@ Used by both the popup (built-in) and `ai-proxy/server.js`, so both sources foll
 | 2026-12-30 | Real Chrome test: built-in AI reports **ready** on this computer. Found that switching the AI source without clicking Save still used the old source (the explanation came from the proxy). The AI source now saves as soon as it is changed. |
 | 2026-12-31 | Built-in AI called a Low page "a phishing attempt". Low pages now get their own instructions ("no warning signs found, not a guarantee") and the filter works both ways: answers calling a Low page phishing/a scam are withheld, just like answers calling a risky page safe. Enable AI and AI source save themselves; the Save button (now "Save proxy settings") only shows for the proxy. 74/74 tests pass. |
 | 2026-12-31 | On ransomware.live (Low: `.live` address + one mismatched link) built-in AI said the site was "flagged as risky" and "might attempt to steal your information". The Low instructions now say any listed signals are minor, and the filter also withholds softer alarming wording ("flagged as risky", "might steal", "is suspicious") on Low pages. 78/78 tests pass. |
+| 2026-12-31 | Merged into `dev` (PR #2) and released to `main` (PR #3) with the MIT license and README credits. Work log tidied for public readers (local paths and backup notes removed). |
+| 2026-12-31 | README updated for current features (PR #4). Fixed "Extension context invalidated" errors from scripts left in open tabs after an extension reload: `content.js` and `gmail.js` now stop quietly (PR #5). |
