@@ -217,6 +217,16 @@ body {
   padding: 8px 10px;
 }
 
+.settings select {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: #1b2333;
+  color: var(--fg);
+  border-radius: 8px;
+  padding: 7px 8px;
+}
+
 .settingsHint {
   margin-top: 8px;
   font-size: 12px;

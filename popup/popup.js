@@ -1,18 +1,98 @@
-(() => {
-  const SESSION_KEY = "tabRiskState";
-  const DISMISS_MS = 10 * 60 * 1000;
+import { cleanSummary, buildPrompt, finalizeAnswer } from "../ai/aiSafety.js";
 
+(() => {
+  // Preferences sync; the proxy token is a secret and stays on this device (storage.local).
+  // AI source: "builtin" = Chrome's on-device model (default, free, private),
+  //            "proxy"   = the optional ai-proxy server with the user's own Gemini key.
   async function getConfig() {
-    return await chrome.storage.sync.get({
-      geminiEnabled: false,
-      aiProxyEnabled: true,
-      aiProxyUrl: "http://localhost:3000/scan",
-      aiProxyToken: "blue-team-ploy"
+    const prefs = await chrome.storage.sync.get({
+      geminiEnabled: true,
+      aiSource: "",
+      aiProxyEnabled: false,
+      aiProxyUrl: "http://localhost:3000/scan"
     });
+    const { aiProxyToken } = await chrome.storage.local.get({ aiProxyToken: "" });
+    // Installs set up before the source choice existed keep using their proxy
+    const aiSource = prefs.aiSource || (prefs.aiProxyEnabled && aiProxyToken ? "proxy" : "builtin");
+    return { ...prefs, aiSource, aiProxyToken };
   }
 
   async function setConfig(next) {
-    await chrome.storage.sync.set(next);
+    const { aiProxyToken, ...prefs } = next;
+    await chrome.storage.sync.set({ ...prefs, aiProxyEnabled: prefs.aiSource === "proxy" });
+    await chrome.storage.local.set({ aiProxyToken: aiProxyToken || "" });
+  }
+
+  // ===== Chrome's built-in AI (Prompt API, Gemini Nano on this device) =====
+  // Only English is supported for output today (Chrome also supports ja/es/de/fr; not Thai).
+  const LM_OPTS = {
+    expectedInputs: [{ type: "text", languages: ["en"] }],
+    expectedOutputs: [{ type: "text", languages: ["en"] }]
+  };
+
+  async function builtinAvailability() {
+    if (typeof LanguageModel === "undefined") return "unsupported";
+    try {
+      return await LanguageModel.availability(LM_OPTS);
+    } catch {
+      return "unavailable";
+    }
+  }
+
+  const BUILTIN_STATUS = {
+    unsupported: "Built-in AI needs desktop Chrome 138 or newer. Use the AI proxy instead, or rely on the risk level and advice above.",
+    unavailable: "Built-in AI isn't available on this device. It needs 22 GB of free disk space and a graphics card with more than 4 GB of memory (or 16 GB RAM and 4+ CPU cores).",
+    downloadable: "Built-in AI: needs a one-time model download (several GB). Click Ask AI to start it.",
+    downloading: "Built-in AI: downloading the model...",
+    available: "Built-in AI: ready. It runs on this device, so nothing is sent online."
+  };
+
+  /**
+   * Explain a scan result with the on-device model.
+   * interactive=false (automatic use) never starts a model download.
+   * Returns the text, or null (with a toast when interactive).
+   */
+  async function builtinExplain(entry, { interactive }) {
+    const avail = await builtinAvailability();
+    if (avail === "unsupported" || avail === "unavailable") {
+      if (interactive) showToast(BUILTIN_STATUS[avail], 5200);
+      return null;
+    }
+    if (!interactive && avail !== "available") return null;
+
+    const summary = cleanSummary({
+      hostname: entry?.hostname,
+      level: entry?.assessment?.level,
+      score: entry?.assessment?.score,
+      reasons: entry?.assessment?.reasons
+    });
+    if (!summary) return null;
+
+    let session;
+    try {
+      session = await LanguageModel.create({
+        ...LM_OPTS,
+        monitor(m) {
+          m.addEventListener("downloadprogress", (e) => {
+            showToast(`Downloading Chrome's AI model (one time)... ${Math.round(e.loaded * 100)}%`, 0);
+          });
+        }
+      });
+    } catch (err) {
+      if (interactive) {
+        showToast(err?.name === "NotAllowedError"
+          ? "Click Ask AI again to start the AI model download."
+          : `Built-in AI couldn't start: ${String(err?.message || err).slice(0, 100)}`, 4200);
+      }
+      return null;
+    }
+    try {
+      if (interactive) showToast("Asking Chrome's built-in AI...", 0);
+      const out = await session.prompt(buildPrompt(summary), { signal: AbortSignal.timeout(60000) });
+      return finalizeAnswer(summary.level, out) || null;
+    } finally {
+      session.destroy?.();
+    }
   }
 
   async function getActiveTabId() {
@@ -43,6 +123,35 @@
     }
   }
 
+  // Same rule as ai/geminiClient.js: HTTPS anywhere, plain HTTP only on this computer
+  function isSafeProxyUrl(raw) {
+    try {
+      const u = new URL(String(raw || ""));
+      if (u.username || u.password) return false;
+      if (u.protocol === "https:") return true;
+      return u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+    } catch {
+      return false;
+    }
+  }
+
+  // The setup hint is only useful until a token has been saved
+  // The proxy setup hint is only useful while using the proxy without a saved token
+  function updateSetupHint(token, source = $("aiSource")?.value) {
+    $("settingsHint")?.classList.toggle("hidden", source !== "proxy" || !!token);
+  }
+
+  async function updateSourceUI(source, token) {
+    $("proxySettings")?.classList.toggle("hidden", source !== "proxy");
+    // Source and Enable AI save themselves; Save is only for the proxy URL and token
+    $("btnSaveGemini")?.classList.toggle("hidden", source !== "proxy");
+    updateSetupHint(token, source);
+    const status = $("aiStatus");
+    if (!status) return;
+    status.textContent = source === "builtin" ? BUILTIN_STATUS[await builtinAvailability()] || "" : "";
+    status.classList.toggle("hidden", source !== "builtin");
+  }
+
   function isRestrictedUrl(url) {
     const u = String(url || "");
     return (
@@ -52,24 +161,6 @@
       u.startsWith("chrome-extension://") ||
       u.startsWith("view-source:")
     );
-  }
-
-  async function getState() {
-    try {
-      const out = await chrome.storage.session.get({ [SESSION_KEY]: {} });
-      return out[SESSION_KEY] || {};
-    } catch {
-      const out = await chrome.storage.local.get({ [SESSION_KEY]: {} });
-      return out[SESSION_KEY] || {};
-    }
-  }
-
-  async function setState(state) {
-    try {
-      await chrome.storage.session.set({ [SESSION_KEY]: state });
-    } catch {
-      await chrome.storage.local.set({ [SESSION_KEY]: state });
-    }
   }
 
   const $ = (id) => document.getElementById(id);
@@ -96,6 +187,13 @@
     if (level === "medium") return "Medium";
     if (level === "low") return "Low";
     return "Unknown";
+  }
+
+  function toThaiLevel(level) {
+    if (level === "high") return "สูง";
+    if (level === "medium") return "ปานกลาง";
+    if (level === "low") return "ต่ำ";
+    return "ไม่ทราบ";
   }
 
   function defaultAdvice(level, summary) {
@@ -188,8 +286,13 @@
     const reasons = Array.isArray(assessment.reasons) ? assessment.reasons : [];
     const updatedAt = entry?.updatedAt;
 
+    // In Gmail, the open email's result (from gmail.js) can be worse than the page's
+    const email = entry?.email;
+    const rank = { low: 0, medium: 1, high: 2 };
+    const shownLevel = email && rank[email.level] > (rank[level] ?? 0) ? email.level : level;
+
     $("hostname").textContent = hostname;
-    setRiskBadge(level);
+    setRiskBadge(shownLevel);
     $("score").textContent = score ?? "—";
     $("updatedAt").textContent = formatTime(updatedAt);
 
@@ -209,12 +312,15 @@
         )
       );
 
+      // A password box alone is normal (every real login page has one). It only
+      // matters when the page also looks suspicious, which is how the score works too.
+      const risky = shownLevel === "medium" || shownLevel === "high";
       const hasPw = !!summary?.fields?.hasPasswordField;
       checksEl.appendChild(
         card(
           "Password Field",
           hasPw ? "Detected" : "Not Found",
-          pill(hasPw ? "Warning" : "OK", hasPw ? "warn" : "ok")
+          hasPw && risky ? pill("Warning", "warn") : pill("OK", "ok")
         )
       );
 
@@ -223,7 +329,7 @@
         card(
           "Sensitive Inputs",
           hasSensitive ? "Form Present" : "Not Found",
-          pill(hasSensitive ? "Warning" : "OK", hasSensitive ? "warn" : "ok")
+          hasSensitive && risky ? pill("Warning", "warn") : pill("OK", "ok")
         )
       );
 
@@ -239,7 +345,7 @@
       const keywordHits = Number(summary?.keywords?.totalKeywordHits || 0);
       checksEl.appendChild(
         card(
-          "Urgency Keywords",
+          "Threat / Urgency Phrases",
           keywordHits ? `${keywordHits} hits` : "None",
           pill(keywordHits ? "Warning" : "OK", keywordHits ? "warn" : "ok")
         )
@@ -248,7 +354,7 @@
       const downloads = Number(summary?.downloads?.suspiciousDownloadLinks || 0);
       checksEl.appendChild(
         card(
-          "Suspicious Downloads",
+          "Executable Downloads",
           downloads ? `${downloads} links` : "None",
           pill(downloads ? "Warning" : "OK", downloads ? "warn" : "ok")
         )
@@ -257,8 +363,12 @@
 
     const reasonsEl = $("reasons");
     reasonsEl.innerHTML = "";
-    if (reasons.length === 0) {
-      reasonsEl.innerHTML = "<li>ยังไม่พบสัญญาณเฉพาะเจาะจง</li>";
+    if (email && email.level !== "low") {
+      const li = document.createElement("li");
+      li.textContent = `Open email (${email.level.toUpperCase()}) from ${email.sender}: ${email.reason}`;
+      reasonsEl.appendChild(li);
+    } else if (reasons.length === 0) {
+      reasonsEl.innerHTML = "<li>No warning signs found</li>";
     } else {
       reasons.slice(0, 6).forEach(r => {
         const li = document.createElement("li");
@@ -267,7 +377,7 @@
       });
     }
 
-    const adviceText = defaultAdvice(level, entry?.signalsSummary);
+    const adviceText = defaultAdvice(shownLevel, entry?.signalsSummary);
     $("advice").textContent = adviceText;
 
     const aiAdviceWrap = $("aiAdviceWrap");
@@ -348,13 +458,11 @@
     }
   }
 
+  // All state changes go through the background (one queue per tab), so the popup
+  // and the scanner can no longer overwrite each other's updates.
   async function dismissForTab(tabId) {
-    const state = await getState();
-    state[String(tabId)] = {
-      ...(state[String(tabId)] || {}),
-      suppressUntil: Date.now() + DISMISS_MS
-    };
-    await setState(state);
+    const res = await chrome.runtime.sendMessage({ type: "DISMISS_TAB", tabId });
+    return res?.ok ? res.entry : null;
   }
 
   async function init() {
@@ -362,186 +470,203 @@
     const tabId = activeTab?.id ?? null;
     if (!tabId) return render(null);
 
-    const state = await getState();
-    render(state[String(tabId)] || null);
-
-    // Try to re-render with the freshest state from the service worker.
-    const latest = await getLatestEntryFromBackground(tabId);
-    if (latest) render(latest);
+    render(await getLatestEntryFromBackground(tabId));
 
     // Load AI settings
     try {
       const cfg = await getConfig();
       if ($("geminiEnabled")) $("geminiEnabled").checked = !!cfg.geminiEnabled;
-      if ($("aiProxyEnabled")) $("aiProxyEnabled").checked = cfg.aiProxyEnabled !== false;
+      if ($("aiSource")) $("aiSource").value = cfg.aiSource;
       if ($("aiProxyUrl")) $("aiProxyUrl").value = cfg.aiProxyUrl || "http://localhost:3000/scan";
-      if ($("aiProxyToken")) $("aiProxyToken").value = cfg.aiProxyToken || "blue-team-ploy";
+      if ($("aiProxyToken")) $("aiProxyToken").value = cfg.aiProxyToken || "";
+      await updateSourceUI(cfg.aiSource, cfg.aiProxyToken);
+      $("geminiEnabled")?.addEventListener("change", async () => {
+        const on = !!$("geminiEnabled").checked;
+        await chrome.storage.sync.set({ geminiEnabled: on });
+        showToast(on ? "AI explanations on" : "AI explanations off", 1800);
+      });
+
+      // Switching the source takes effect at once (no need to click Save); Ask AI
+      // always uses the source that is shown
+      $("aiSource")?.addEventListener("change", async () => {
+        const aiSource = $("aiSource").value === "proxy" ? "proxy" : "builtin";
+        await chrome.storage.sync.set({ aiSource, aiProxyEnabled: aiSource === "proxy" });
+        await updateSourceUI(aiSource, $("aiProxyToken")?.value);
+        showToast(aiSource === "proxy" ? "AI source: AI proxy" : "AI source: built-in Chrome AI", 1800);
+      });
+
+      // Risky page without an explanation yet: let the on-device model explain it
+      // automatically (only if the model is already downloaded; never starts a download).
+      const current = await getLatestEntryFromBackground(tabId);
+      const lvl = current?.assessment?.level;
+      if (cfg.geminiEnabled && cfg.aiSource === "builtin" && (lvl === "high" || lvl === "medium") && !current.geminiAdvice) {
+        builtinExplain(current, { interactive: false })
+          .then(text => text && saveAndShowAdvice(current, text))
+          .catch(() => {});
+      }
     } catch {
       // ignore
     }
 
     $("btnDismiss")?.addEventListener("click", async () => {
-      await dismissForTab(tabId);
-      const state2 = await getState();
-      render(state2[String(tabId)] || null);
+      const entry = await dismissForTab(tabId);
+      render(entry || await getLatestEntryFromBackground(tabId));
       showToast("ปิดการเตือน 10 นาทีแล้ว");
     });
 
     $("btnContinue")?.addEventListener("click", () => window.close());
 
-    $("btnRescan")?.addEventListener("click", async () => {
+    // Ask the page to send fresh signals (injecting the scanner if the tab was opened
+    // before the extension was reloaded) and wait for the new result.
+    async function rescanTab() {
+      const tab = await getActiveTab();
+      const url = tab?.url || "";
+      // Without the "tabs" permission, url is only visible for pages we can scan
+      if (!url || isRestrictedUrl(url)) throw new Error("This tab can't be scanned (browser pages like chrome:// are off-limits)");
+
+      const before = await getLatestEntryFromBackground(tabId);
+      const beforeTs = Number(before?.updatedAt || 0);
+
       try {
-        const tab = await getActiveTab();
-        const url = tab?.url || "";
-        if (isRestrictedUrl(url)) {
-          showToast("แท็บนี้สแกนไม่ได้ (chrome:// / edge:// ฯลฯ)");
+        await chrome.tabs.sendMessage(tabId, { type: "REQUEST_PHISHING_SIGNALS" });
+      } catch (e) {
+        const msg = String(e?.message || e || "");
+        if (!/Receiving end does not exist|Could not establish connection/i.test(msg)) throw e;
+        // The tab existed before the extension (re)loaded: inject the scanner and retry once.
+        await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+        await chrome.tabs.sendMessage(tabId, { type: "REQUEST_PHISHING_SIGNALS" });
+      }
+
+      // Poll for the updated state (the background writes it after receiving signals)
+      for (let i = 0; i < 12; i++) {
+        await new Promise(r => setTimeout(r, 250));
+        const entry = await getLatestEntryFromBackground(tabId);
+        if (entry?.assessment && Number(entry.updatedAt || 0) > beforeTs) return entry;
+      }
+      return null;
+    }
+
+    // Store the explanation in the background (so it stays when the popup reopens) and show it
+    async function saveAndShowAdvice(entry, text) {
+      const res = await chrome.runtime.sendMessage({ type: "SAVE_AI_ADVICE", tabId, hostname: entry.hostname, text });
+      render(res?.entry || { ...entry, geminiAdvice: text });
+    }
+
+    async function askBuiltin() {
+      let entry = await getLatestEntryFromBackground(tabId);
+      if (!entry?.assessment) {
+        showToast("No scan result yet. Scanning this page first...", 0);
+        entry = await rescanTab();
+        if (!entry) {
+          showToast("Couldn't scan this page. Refresh the page and try again.", 4200);
           return;
         }
+        render(entry);
+      }
+      const text = await builtinExplain(entry, { interactive: true });
+      if (!text) {
+        $("aiStatus") && (await updateSourceUI("builtin", $("aiProxyToken")?.value));
+        if ($("toast")?.textContent.startsWith("Asking")) showToast("Built-in AI didn't return an answer.", 3200);
+        return;
+      }
+      await saveAndShowAdvice(entry, text);
+      await updateSourceUI("builtin", $("aiProxyToken")?.value);
+      showToast("AI explanation added", 2200);
+    }
 
-        const before = await getLatestEntryFromBackground(tabId);
-        const beforeTs = Number(before?.updatedAt || 0);
+    async function askAi() {
+      const cfg = await getConfig();
+      if (!cfg.geminiEnabled) {
+        showToast("AI is off: tick Enable AI in AI Settings.", 4200);
+        return;
+      }
+      if (cfg.aiSource === "builtin") return askBuiltin();
 
-        try {
-          await chrome.tabs.sendMessage(tabId, { type: "REQUEST_PHISHING_SIGNALS" });
-        } catch (e) {
-          const msg = String(e?.message || e || "");
-          const missingReceiver = /Receiving end does not exist|Could not establish connection/i.test(msg);
-          if (!missingReceiver) throw e;
+      showToast("Asking AI...", 0);
+      let res = await chrome.runtime.sendMessage({ type: "REQUEST_GEMINI_ADVICE", tabId });
 
-          // If the tab existed before the extension (re)loaded, the content script may not be present.
-          // Inject it and retry once.
-          try {
-            if (chrome?.scripting?.executeScript) {
-              await chrome.scripting.executeScript({
-                target: { tabId },
-                files: ["content.js"]
-              });
-              await chrome.tabs.sendMessage(tabId, { type: "REQUEST_PHISHING_SIGNALS" });
-            } else {
-              throw new Error("scripting_api_unavailable");
-            }
-          } catch (injErr) {
-            const injMsg = String(injErr?.message || injErr || "");
-            throw new Error(`inject_failed: ${injMsg}`);
-          }
+      // No scan result yet (e.g. tab opened before the extension was reloaded): scan, then retry
+      if (res?.error === "no_scan_data") {
+        showToast("No scan result yet. Scanning this page first...", 0);
+        const entry = await rescanTab();
+        if (!entry) {
+          showToast("Couldn't scan this page. Refresh the page and try again.", 4200);
+          return;
         }
-        showToast("กำลังสแกนใหม่...", 0);
+        render(entry);
+        showToast("Asking AI...", 0);
+        res = await chrome.runtime.sendMessage({ type: "REQUEST_GEMINI_ADVICE", tabId });
+      }
 
-        // Poll a few times for updated state (background writes to storage after receiving signals)
-        let updated = null;
-        for (let i = 0; i < 10; i++) {
-          await new Promise(r => setTimeout(r, 250));
-          const entry = await getLatestEntryFromBackground(tabId);
-          const ts = Number(entry?.updatedAt || 0);
-          if (entry && ts && ts > beforeTs) {
-            updated = entry;
-            break;
-          }
+      if (!res) {
+        showToast("No reply from the extension. Reload it and make sure ai-proxy is running.", 4200);
+      } else if (res.ok) {
+        render(res.entry || await getLatestEntryFromBackground(tabId));
+        showToast("AI explanation added", 2200);
+      } else if (res.error === "no_ai_response") {
+        const details = String(res.details || "").trim();
+        showToast(details === "disabled"
+          ? "AI is off: tick Enable AI in AI Settings."
+          : details
+            ? `AI failed: ${details.slice(0, 120)}`
+            : "AI didn't answer. Check ai-proxy is running and the key in .env is valid.", 4200);
+      } else {
+        showToast(`AI failed (${res.error || "unknown error"})`, 3200);
+      }
+    }
+
+    $("btnRescan")?.addEventListener("click", async () => {
+      try {
+        showToast("Rescanning...", 0);
+        const updated = await rescanTab();
+        if (!updated) {
+          render(await getLatestEntryFromBackground(tabId));
+          showToast("No new result yet. Try refreshing the page.", 4200);
+          return;
         }
-
-        if (updated) {
-          render(updated);
-          showToast("อัปเดตผลสแกนแล้ว", 2000);
-
-          // Optional: trigger AI right after a successful rescan (helps confirm proxy logs)
-          const cfg = await getConfig();
-          if (cfg?.geminiEnabled) {
-            showToast("กำลังถาม AI...", 0);
-            const res = await chrome.runtime.sendMessage({ type: "REQUEST_GEMINI_ADVICE", tabId });
-            if (res?.ok) {
-              const state2 = await getState();
-              state2[String(tabId)] = {
-                ...(state2[String(tabId)] || {}),
-                geminiAdvice: res.advice,
-                updatedAt: Date.now()
-              };
-              await setState(state2);
-              render(state2[String(tabId)] || null);
-              showToast("ได้คำตอบจาก AI แล้ว", 2200);
-            } else if (res?.details) {
-              showToast(`AI ไม่สำเร็จ: ${String(res.details).slice(0, 120)}`, 4200);
-            } else {
-              showToast("AI ไม่สำเร็จ", 3200);
-            }
-          }
-        } else {
-          // fall back to local read
-          const state2 = await getState();
-          render(state2[String(tabId)] || null);
-          showToast("ยังไม่เห็นผลสแกนใหม่ ลองรีเฟรชหน้าเว็บหรือเปิดเว็บ http/https ทั่วไป", 4200);
-        }
+        render(updated);
+        showToast("Scan updated", 2000);
+        // With AI enabled, refresh the explanation for the new result too
+        const cfg = await getConfig();
+        if (cfg?.geminiEnabled) await askAi();
       } catch (err) {
-        const msg = String(err?.message || err || "");
-        showToast(msg
-          ? `สแกนใหม่ไม่สำเร็จ: ${msg.slice(0, 120)}`
-          : "สแกนใหม่ไม่สำเร็จ (แท็บนี้อาจบล็อกสคริปต์)",
-          4200);
+        showToast(`Rescan failed: ${String(err?.message || err).slice(0, 120)}`, 4200);
       }
     });
 
     $("btnSaveGemini")?.addEventListener("click", async () => {
       try {
         const enabled = !!$("geminiEnabled")?.checked;
-        const proxyEnabled = !!$("aiProxyEnabled")?.checked;
+        const aiSource = $("aiSource")?.value === "proxy" ? "proxy" : "builtin";
         const proxyUrl = String($("aiProxyUrl")?.value || "").trim() || "http://localhost:3000/scan";
-        const proxyToken = String($("aiProxyToken")?.value || "").trim() || "blue-team-ploy";
+        const proxyToken = String($("aiProxyToken")?.value || "").trim();
+        if (aiSource === "proxy" && !isSafeProxyUrl(proxyUrl)) {
+          showToast("Proxy URL must be https:// or http://localhost", 4200);
+          return;
+        }
         await setConfig({
           geminiEnabled: enabled,
-          aiProxyEnabled: proxyEnabled,
+          aiSource,
           aiProxyUrl: proxyUrl,
           aiProxyToken: proxyToken
         });
-        showToast("บันทึกการตั้งค่า AI แล้ว");
+        await updateSourceUI(aiSource, proxyToken);
+        showToast("AI settings saved");
       } catch {
-        showToast("บันทึกไม่สำเร็จ");
+        showToast("Couldn't save the settings");
       }
     });
 
     $("btnAskAI")?.addEventListener("click", async () => {
       try {
-        showToast("กำลังถาม AI...", 0);
-        const res = await chrome.runtime.sendMessage({ type: "REQUEST_GEMINI_ADVICE", tabId });
-
-        if (!res) {
-          showToast("ไม่มีการตอบกลับจากระบบ AI (ลอง Reload extension และเปิด ai-proxy)", 4200);
-          return;
-        }
-        if (!res?.ok) {
-          const err = res?.error || "unknown";
-          if (err === "no_scan_data") showToast("ยังไม่มีผลสแกน ลองกด “สแกนใหม่” ก่อน");
-          else if (err === "no_ai_response") {
-            const details = String(res?.details || "").trim();
-            showToast(details
-              ? `AI ไม่สำเร็จ: ${details.slice(0, 120)}`
-              : "AI ยังไม่ตอบ (เช็คว่า ai-proxy รันอยู่ และคีย์ใน .env ถูกต้อง)",
-              4200);
-          }
-          else if (err === "missing_tab") showToast("หาแท็บไม่เจอ");
-          else showToast("ถาม AI ไม่สำเร็จ");
-          return;
-        }
-
-        const state2 = await getState();
-        state2[String(tabId)] = {
-          ...(state2[String(tabId)] || {}),
-          geminiAdvice: res.advice,
-          updatedAt: Date.now()
-        };
-        await setState(state2);
-        render(state2[String(tabId)] || null);
-        showToast("ได้คำตอบจาก AI แล้ว", 2200);
+        await askAi();
       } catch (err) {
-        const msg = String(err?.message || err || "").trim();
-        showToast(msg
-          ? `ถาม AI ไม่สำเร็จ: ${msg.slice(0, 120)}`
-          : "ถาม AI ไม่สำเร็จ (service worker อาจยังไม่พร้อม)",
-          4200);
+        showToast(`AI failed: ${String(err?.message || err).slice(0, 120)}`, 4200);
       }
     });
 
     $("btnCopy")?.addEventListener("click", async () => {
-      const state2 = await getState();
-      const entry = state2[String(tabId)] || null;
+      const entry = await getLatestEntryFromBackground(tabId);
       const report = buildReport(entry);
       const ok = await copyToClipboard(report);
       showToast(ok ? "คัดลอกรายงานแล้ว" : "คัดลอกไม่สำเร็จ");
