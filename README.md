@@ -52,4 +52,4 @@ Since the competition, the project has been maintained and largely rewritten by 
 
 ## License
 
-This project was built for educational and competition purposes.
+Released under the [MIT License](LICENSE).
