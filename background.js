@@ -1,8 +1,9 @@
 import { assessPhishingRisk } from "./rules/phishingRules.js";
+import { analyzeUrl, KNOWN_BRANDS } from "./rules/urlChecks.js";
 import { getSecurityRiskExplanation } from "./ai/geminiClient.js";
+import { assessEmail, headerSignals, parseAddress } from "./rules/emailChecks.js";
 
 const WARNING_COOLDOWN_MS = 10 * 60 * 1000;
-const SESSION_KEY = "tabRiskState";
 
 const NOTIFY_ICON_DATA_URL =
   "data:image/svg+xml;charset=utf-8," +
@@ -15,32 +16,89 @@ const NOTIFY_ICON_DATA_URL =
     </svg>`
   );
 
+// Preferences sync across the user's Chrome profiles; the proxy token is a secret,
+// so it is kept in chrome.storage.local (this device only, not synced to Google).
 async function getConfig() {
-  return await chrome.storage.sync.get({
+  const prefs = await chrome.storage.sync.get({
     geminiEnabled: false,
-    geminiApiKey: "",
     aiProxyEnabled: true,
-    aiProxyUrl: "http://localhost:3000/scan",
-    aiProxyToken: "blue-team-ploy"
+    aiProxyUrl: "http://localhost:3000/scan"
   });
+  const { aiProxyToken } = await chrome.storage.local.get({ aiProxyToken: "" });
+  return { ...prefs, aiProxyToken };
 }
 
-async function getSessionState() {
+chrome.runtime.onInstalled.addListener(async () => {
+  // Older versions could store a raw Gemini API key in sync storage (unencrypted,
+  // synced to the Google account) and used a public default token. Remove both.
   try {
-    const out = await chrome.storage.session.get({ [SESSION_KEY]: {} });
-    return out[SESSION_KEY] || {};
+    await chrome.storage.sync.remove("geminiApiKey");
+    // Old shared state object (replaced by one key per tab)
+    await chrome.storage.local.remove("tabRiskState");
+    await chrome.storage.session.remove("tabRiskState");
+    // Move a token saved by older versions out of sync storage (drop the old public default)
+    const { aiProxyToken } = await chrome.storage.sync.get({ aiProxyToken: "" });
+    if (aiProxyToken && aiProxyToken !== "blue-team-ploy") await chrome.storage.local.set({ aiProxyToken });
+    await chrome.storage.sync.remove("aiProxyToken");
   } catch {
-    const out = await chrome.storage.local.get({ [SESSION_KEY]: {} });
-    return out[SESSION_KEY] || {};
+    // ignore
+  }
+});
+
+// ===== Per-tab state =====
+// Each tab has its own storage key ("tab:<id>"), and every read-modify-write of a
+// tab's entry runs through that tab's queue. Previously all tabs shared one object
+// and the popup wrote to it too, so concurrent writes could silently drop each
+// other's changes (e.g. "Dismiss 10 minutes" being lost).
+const DISMISS_MS = 10 * 60 * 1000;
+const tabKey = (tabId) => `tab:${tabId}`;
+
+async function getTab(tabId) {
+  const key = tabKey(tabId);
+  try {
+    return (await chrome.storage.session.get(key))[key] || null;
+  } catch {
+    return (await chrome.storage.local.get(key))[key] || null;
   }
 }
 
-async function setSessionState(state) {
+async function setTab(tabId, entry) {
+  const item = { [tabKey(tabId)]: entry };
   try {
-    await chrome.storage.session.set({ [SESSION_KEY]: state });
+    await chrome.storage.session.set(item);
   } catch {
-    await chrome.storage.local.set({ [SESSION_KEY]: state });
+    await chrome.storage.local.set(item);
   }
+}
+
+async function removeTab(tabId) {
+  const key = tabKey(tabId);
+  try {
+    await chrome.storage.session.remove(key);
+  } catch {
+    // ignore
+  }
+  await chrome.storage.local.remove(key).catch(() => {});
+}
+
+// Serialize work per tab: several scans per page used to run concurrently and
+// overwrite each other's state (which also broke the notification cooldown).
+const queues = new Map();
+function enqueue(tabId, fn) {
+  const prev = queues.get(tabId) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  queues.set(tabId, next);
+  return next;
+}
+
+// Queued read-modify-write of one tab's entry. fn returns the new entry (or null to skip).
+function updateTab(tabId, fn) {
+  return enqueue(tabId, async () => {
+    const cur = await getTab(tabId);
+    const next = fn(cur);
+    if (next) await setTab(tabId, next);
+    return next || cur;
+  });
 }
 
 function badgeForLevel(level) {
@@ -55,13 +113,11 @@ async function setBadge(tabId, level) {
   await chrome.action.setBadgeBackgroundColor({ tabId, color: b.color });
 }
 
-async function maybeNotify(tabId, hostname, assessment) {
-  const state = await getSessionState();
+// Returns true if a notification was shown (caller records lastWarnAt)
+async function maybeNotify(tabId, hostname, assessment, lastWarnAt) {
   const now = Date.now();
-
-  const prev = state[String(tabId)] || {};
-  if (assessment.level !== "high") return;
-  if (now - (prev.lastWarnAt || 0) < WARNING_COOLDOWN_MS) return;
+  if (assessment.level !== "high") return false;
+  if (now - (lastWarnAt || 0) < WARNING_COOLDOWN_MS) return false;
 
   try {
     await chrome.notifications.create(`warn:${tabId}:${now}`, {
@@ -78,61 +134,7 @@ async function maybeNotify(tabId, hostname, assessment) {
     // Never block scanning/AI because of notification failures.
     console.warn("Notification failed:", err);
   }
-
-  state[String(tabId)] = { ...prev, lastWarnAt: now };
-  await setSessionState(state);
-}
-
-async function callGemini(summary) {
-  const { geminiEnabled, geminiApiKey } = await getConfig();
-  if (!geminiEnabled || !geminiApiKey) return null;
-
-  const endpoint =
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${geminiApiKey}`;
-
-  const body = {
-    contents: [{
-      role: "user",
-      parts: [
-        { text: "You are a blue-team security assistant." },
-        { text: JSON.stringify(summary) }
-      ]
-    }],
-    generationConfig: { temperature: 0.2, maxOutputTokens: 150 }
-  };
-
-  let res;
-  try {
-    res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body)
-    });
-  } catch (err) {
-    console.warn("Gemini fetch failed:", err);
-    return null;
-  }
-
-  if (!res.ok) {
-    let details = "";
-    try {
-      details = await res.text();
-    } catch {
-      // ignore
-    }
-    console.warn("Gemini HTTP error:", res.status, details);
-    return null;
-  }
-
-  let json;
-  try {
-    json = await res.json();
-  } catch (err) {
-    console.warn("Gemini JSON parse failed:", err);
-    return null;
-  }
-
-  return json?.candidates?.[0]?.content?.parts?.[0]?.text || null;
+  return true;
 }
 
 async function callAiDetailed(summary) {
@@ -153,138 +155,289 @@ async function callAiDetailed(summary) {
   }
 }
 
+// Store AI advice only if the tab is still on the same site
+function saveAdvice(tabId, hostname, text) {
+  return updateTab(tabId, cur =>
+    cur && cur.hostname === hostname ? { ...cur, geminiAdvice: text, updatedAt: Date.now() } : null
+  );
+}
+
+// Brand names that appear as whole words in the page title
+function brandsInTitle(title) {
+  const t = String(title || "").toLowerCase();
+  return Object.keys(KNOWN_BRANDS).filter(b => new RegExp(`(^|[^a-z])${b}([^a-z]|$)`).test(t));
+}
+
+// ===== Login forms inside iframes =====
+// content.js runs in every frame. Frames report only their input fields; they are
+// merged into the tab's result and always scored with the TOP page's address, so an
+// innocent-looking page can't hide a credential form in an iframe.
+const FIELD_FLAGS = ["hasPasswordField", "hasCardField", "hasOtpField", "hasSensitiveInputs",
+  "formActionExternal", "formActionInsecure"];
+const MAX_FRAMES = 20;
+
+function pickFields(f = {}) {
+  const o = {};
+  for (const k of FIELD_FLAGS) o[k] = !!f[k];
+  o.formActionDomain = String(f.formActionDomain || "").slice(0, 253);
+  return o;
+}
+
+function mergeFields(top = {}, frames = {}) {
+  const out = { ...top };
+  for (const f of Object.values(frames)) {
+    for (const k of FIELD_FLAGS) if (f?.[k]) out[k] = true;
+    if (f?.formActionExternal && !out.formActionDomain) out.formActionDomain = f.formActionDomain;
+  }
+  return out;
+}
+
+// Runs inside the tab's queue (see the message listener)
+async function handleSignals(tabId, sender, incoming) {
+  const isTop = !sender.frameId;
+  const prev = (await getTab(tabId)) || {};
+  const pageUrl = isTop ? (sender.url || sender.tab?.url || "") : (sender.tab?.url || prev.pageUrl || "");
+  const url = analyzeUrl(pageUrl) || {};
+  const hostname = url.hostname || (isTop ? incoming.page?.hostname : prev.hostname) || "unknown";
+  // Keep cooldown/dismiss/frame info while on the same site; reset when the site changes.
+  const sameSite = prev.hostname === hostname;
+
+  const frameFields = sameSite ? { ...(prev.frameFields || {}) } : {};
+  let topRaw;
+  if (isTop) {
+    topRaw = {
+      page: { title: String(incoming.page?.title || "").slice(0, 150), protocol: incoming.page?.protocol },
+      fields: incoming.fields || {},
+      links: incoming.links || {},
+      keywords: incoming.keywords || {}
+    };
+  } else {
+    const ff = pickFields(incoming.fields);
+    const relevant = ff.hasPasswordField || ff.hasCardField || ff.hasOtpField;
+    if (relevant) frameFields[sender.frameId] = ff;
+    else delete frameFields[sender.frameId];
+    const keys = Object.keys(frameFields);
+    if (keys.length > MAX_FRAMES) delete frameFields[keys[0]];
+
+    topRaw = sameSite ? prev.topRaw : null;
+    if (!topRaw) {
+      // The top page hasn't reported yet: remember the frame, score when it does
+      await setTab(tabId, { ...(sameSite ? prev : {}), hostname, pageUrl, frameFields });
+      return { assessment: null, suppressed: false };
+    }
+  }
+  const raw = { ...topRaw, fields: mergeFields(topRaw.fields, frameFields) };
+
+  const signals = {
+    ...raw,
+    url,
+    page: {
+      hostname,
+      protocol: url.protocol || raw.page?.protocol,
+      titleBrands: brandsInTitle(raw.page?.title)
+    }
+  };
+
+  const assessment = assessPhishingRisk(signals);
+
+  const suppressed = !!(sameSite && prev.suppressUntil && Date.now() < prev.suppressUntil);
+
+  const entry = {
+    hostname,
+    email: sameSite ? prev.email : undefined,
+    pageUrl,
+    topRaw,
+    frameFields,
+    assessment,
+    lastWarnAt: sameSite ? prev.lastWarnAt : undefined,
+    suppressUntil: sameSite ? prev.suppressUntil : undefined,
+    geminiAdvice: sameSite && prev.assessment?.score === assessment.score ? prev.geminiAdvice : undefined,
+    signalsSummary: {
+      page: { hostname, protocol: signals.page.protocol },
+      fields: {
+        hasPasswordField: !!raw.fields?.hasPasswordField,
+        hasSensitiveInputs: !!(raw.fields?.hasSensitiveInputs || raw.fields?.hasCardField),
+        formActionExternal: !!(raw.fields?.formActionExternal || raw.fields?.formActionInsecure)
+      },
+      keywords: {
+        totalKeywordHits: Number(raw.keywords?.totalKeywordHits || 0)
+      },
+      downloads: {
+        suspiciousDownloadLinks: Number(raw.links?.executableLinks || 0)
+      }
+    },
+    updatedAt: Date.now()
+  };
+
+  await setBadge(tabId, badgeLevel(entry));
+  if (!suppressed && await maybeNotify(tabId, hostname, assessment, entry.lastWarnAt)) {
+    entry.lastWarnAt = Date.now();
+  }
+  await setTab(tabId, entry);
+
+  if (assessment.level === "high" && !entry.geminiAdvice) {
+    // Don't block the page's response on the AI call; the write is queued separately.
+    callAiDetailed({ page: { hostname }, assessment }).then(({ text }) => {
+      if (text) saveAdvice(tabId, hostname, text);
+    });
+  }
+
+  return { assessment, suppressed };
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  enqueue(tabId, () => removeTab(tabId)).finally(() => queues.delete(tabId));
+});
+
+// Messages that read or change other tabs' data may only come from our own popup,
+// never from a content script (which runs inside untrusted web pages).
+function isFromPopup(sender) {
+  return sender.id === chrome.runtime.id &&
+    !sender.tab &&
+    typeof sender.url === "string" &&
+    sender.url.startsWith(chrome.runtime.getURL("popup/"));
+}
+
+function isFromGmail(sender) {
+  return sender.id === chrome.runtime.id &&
+    typeof sender.tab?.id === "number" &&
+    !sender.frameId &&
+    typeof sender.url === "string" &&
+    sender.url.startsWith("https://mail.google.com/");
+}
+
+// The badge shows the worse of the page result and the open email's result (Gmail)
+const LEVEL_RANK = { low: 0, medium: 1, high: 2 };
+function badgeLevel(entry) {
+  const page = entry?.assessment?.level || "low";
+  const mail = entry?.email?.level || "low";
+  return (LEVEL_RANK[mail] || 0) > (LEVEL_RANK[page] || 0) ? mail : page;
+}
+
+async function handleEmailStatus(tabId, status) {
+  const level = ["low", "medium", "high"].includes(status?.level) ? status.level : null;
+  const email = level ? {
+    level,
+    sender: String(status.sender || "").slice(0, 320),
+    reason: String(status.reason || "").slice(0, 300)
+  } : undefined;
+
+  const entry = await updateTab(tabId, cur => ({ ...(cur || {}), email, updatedAt: Date.now() }));
+  await setBadge(tabId, badgeLevel(entry));
+
+  // HIGH-risk email: a Chrome notification can't be faked by the email's HTML
+  if (email?.level === "high") {
+    const key = `${email.sender}|${email.reason}`;
+    if (notifiedEmails.get(tabId) !== key) {
+      notifiedEmails.set(tabId, key);
+      chrome.notifications.create(`email:${tabId}:${Date.now()}`, {
+        type: "basic",
+        iconUrl: NOTIFY_ICON_DATA_URL,
+        title: "Phishing email warning",
+        message: `The email from ${email.sender} looks like phishing.\n${email.reason}`,
+        priority: 2
+      }).catch?.(() => {});
+    }
+  }
+}
+const notifiedEmails = new Map();
+
+function handleEmailSignals(email) {
+  const raw = typeof email.rawHeaders === "string" ? email.rawHeaders.slice(0, 64 * 1024) : "";
+  const fromHeaders = raw ? headerSignals(raw) : null;
+  // The From shown in Gmail's page is the fallback when headers could not be loaded
+  const domFrom = parseAddress(`${String(email.from?.name || "").slice(0, 200)} <${String(email.from?.address || "").slice(0, 320)}>`);
+  const imitatesExtension = email.imitatesExtension === true;
+  const links = (Array.isArray(email.links) ? email.links : []).slice(0, 300).map(l => ({
+    href: String(l?.href || "").slice(0, 2048),
+    text: String(l?.text || "").slice(0, 200)
+  }));
+
+  return assessEmail({
+    from: fromHeaders?.from?.address ? fromHeaders.from : domFrom,
+    replyTo: fromHeaders?.replyTo || null,
+    returnPath: fromHeaders?.returnPath || null,
+    auth: fromHeaders?.auth?.source ? fromHeaders.auth : null,
+    links,
+    imitatesExtension
+  });
+}
+
+const POPUP_MESSAGES = new Set(["GET_TAB_STATE", "REQUEST_GEMINI_ADVICE", "DISMISS_TAB"]);
+
+async function handlePopupMessage(msg) {
+  const tabId = msg?.tabId;
+  if (!Number.isInteger(tabId)) return { ok: false, error: "missing_tab" };
+
+  if (msg.type === "GET_TAB_STATE") {
+    return { ok: true, entry: await getTab(tabId) };
+  }
+
+  if (msg.type === "DISMISS_TAB") {
+    const entry = await updateTab(tabId, cur =>
+      cur ? { ...cur, suppressUntil: Date.now() + DISMISS_MS } : null
+    );
+    return { ok: true, entry };
+  }
+
+  // REQUEST_GEMINI_ADVICE
+  const entry = await getTab(tabId);
+  if (!entry?.hostname || !entry?.assessment) return { ok: false, error: "no_scan_data" };
+
+  const out = await callAiDetailed({ page: { hostname: entry.hostname }, assessment: entry.assessment });
+  if (!out.text) return { ok: false, error: "no_ai_response", details: out.error };
+
+  const saved = await saveAdvice(tabId, entry.hostname, out.text);
+  return { ok: true, advice: out.text, entry: saved };
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg?.type === "GET_TAB_STATE") {
-    (async () => {
-      try {
-        const tabId = msg?.tabId;
-        if (typeof tabId !== "number") return sendResponse({ ok: false, error: "missing_tab" });
-
-        const state = await getSessionState();
-        return sendResponse({ ok: true, entry: state[String(tabId)] || null });
-      } catch (err) {
-        console.warn("GET_TAB_STATE failed:", err);
-        return sendResponse({ ok: false, error: "internal_error" });
-      }
-    })();
+  if (POPUP_MESSAGES.has(msg?.type)) {
+    if (!isFromPopup(sender)) {
+      sendResponse({ ok: false, error: "forbidden" });
+      return;
+    }
+    handlePopupMessage(msg)
+      .then(sendResponse)
+      .catch(err => {
+        console.warn(`${msg.type} failed:`, err);
+        sendResponse({ ok: false, error: "internal_error" });
+      });
     return true;
   }
 
-  if (msg?.type === "REQUEST_GEMINI_ADVICE") {
-    (async () => {
-      try {
-        const tabId = msg?.tabId;
-        if (typeof tabId !== "number") return sendResponse({ ok: false, error: "missing_tab" });
-
-        const state = await getSessionState();
-        const entry = state[String(tabId)] || null;
-        const hostname = entry?.hostname;
-        const assessment = entry?.assessment;
-
-        if (!hostname || !assessment) {
-          return sendResponse({ ok: false, error: "no_scan_data" });
-        }
-
-        const out = await callAiDetailed({ page: { hostname }, assessment });
-        if (!out.text) return sendResponse({ ok: false, error: "no_ai_response", details: out.error });
-
-        state[String(tabId)] = { ...(entry || {}), geminiAdvice: out.text, updatedAt: Date.now() };
-        await setSessionState(state);
-        return sendResponse({ ok: true, advice: out.text });
-      } catch (err) {
-        console.warn("REQUEST_GEMINI_ADVICE failed:", err);
-        return sendResponse({ ok: false, error: "internal_error" });
-      }
-    })();
-    return true;
+  if (msg?.type === "email_signals") {
+    // Only from gmail.js running in Gmail's top frame. The email data is checked here and
+    // sent straight back: it is never stored, logged or sent outside the browser.
+    if (!isFromGmail(sender)) return;
+    try {
+      sendResponse({ ok: true, result: handleEmailSignals(msg.email || {}) });
+    } catch (err) {
+      console.warn("Email check failed:", err);
+      sendResponse({ ok: false });
+    }
+    return;
   }
 
-  const isPhishingSignals = msg?.type === "phishing_signals";
-  const isLegacySecuritySignals = msg?.type === "SECURITY_SIGNALS";
-  if (!isPhishingSignals && !isLegacySecuritySignals) return;
+  if (msg?.type === "email_status") {
+    if (!isFromGmail(sender)) return;
+    // Not wrapped in enqueue(): handleEmailStatus uses updateTab, which queues itself
+    handleEmailStatus(sender.tab.id, msg.status).catch(err => console.warn("Email status failed:", err));
+    return;
+  }
+
+  if (msg?.type !== "phishing_signals") return;
 
   const tabId = sender.tab?.id;
   if (typeof tabId !== "number") return;
 
-  (async () => {
-    try {
-    // Normalize signals to the schema used by rules/phishingRules.js
-    let signals = {};
-    if (isPhishingSignals) {
-      signals = msg.signals || {};
-    } else {
-      // Legacy content script shape
-      const p = msg.payload || {};
-      signals = {
-        page: { hostname: p.hostname, protocol: p.protocol },
-        fields: {
-          hasPasswordField: !!p?.inputs?.password,
-          hasSensitiveInputs: !!(p?.inputs?.email || p?.inputs?.phone || p?.inputs?.creditCard),
-          formActionExternal: false
-        },
-        keywords: {
-          urgentLanguage: Number(p?.indicators?.riskyKeywordsDetected || 0) > 0,
-          accountThreats: false,
-          downloadExecutable: Number(p?.indicators?.suspiciousDownloads || 0) > 0,
-          totalKeywordHits: Number(p?.indicators?.riskyKeywordsDetected || 0),
-          uniqueKeywordsHit: Number(p?.indicators?.riskyKeywordsDetected || 0)
-        },
-        downloads: {
-          suspiciousDownloadLinks: Number(p?.indicators?.suspiciousDownloads || 0)
-        }
-      };
-    }
-
-    let hostname = signals.page?.hostname || "unknown";
-    if (hostname === "unknown" && sender.tab?.url) {
-      try {
-        hostname = new URL(sender.tab.url).hostname || "unknown";
-      } catch {
-        // ignore
-      }
-    }
-
-    const assessment = assessPhishingRisk(signals);
-
-    await setBadge(tabId, assessment.level);
-    await maybeNotify(tabId, hostname, assessment);
-
-    const state = await getSessionState();
-    state[String(tabId)] = {
-      hostname,
-      assessment,
-      signalsSummary: {
-        page: {
-          hostname,
-          protocol: signals?.page?.protocol
-        },
-        fields: {
-          hasPasswordField: !!signals?.fields?.hasPasswordField,
-          hasSensitiveInputs: !!signals?.fields?.hasSensitiveInputs,
-          formActionExternal: !!signals?.fields?.formActionExternal
-        },
-        keywords: {
-          totalKeywordHits: Number(signals?.keywords?.totalKeywordHits || 0),
-          uniqueKeywordsHit: Number(signals?.keywords?.uniqueKeywordsHit || 0)
-        },
-        downloads: {
-          suspiciousDownloadLinks: Number(signals?.downloads?.suspiciousDownloadLinks || 0)
-        }
-      },
-      updatedAt: Date.now()
-    };
-    await setSessionState(state);
-
-    const advice = (assessment?.level === "high")
-      ? (await callAiDetailed({ page: { hostname }, assessment })).text
-      : null;
-
-    if (advice) {
-      state[String(tabId)].geminiAdvice = advice;
-      await setSessionState(state);
-    }
-    } catch (err) {
+  // Frames are accepted too: handleSignals merges their input fields into the tab's
+  // result (scored with the top page's address) instead of overwriting it.
+  enqueue(tabId, () => handleSignals(tabId, sender, msg.signals || {}))
+    .then(sendResponse)
+    .catch(err => {
       console.warn("Processing phishing signals failed:", err);
-    }
-  })();
+      sendResponse(null);
+    });
+  return true;
 });
