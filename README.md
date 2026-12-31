@@ -66,6 +66,8 @@ npm test   # runs the unit tests in tests/
 
 Change history and design notes: [docs/accuracy-improvements.md](docs/accuracy-improvements.md).
 
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). To report a security problem privately, see [SECURITY.md](SECURITY.md).
+
 ## Agent skill
 
 Notify-PT's link and email checks are also available as an agent skill for AI agents like Claude Code, Codex and Cursor. The agent runs the checks offline and explains the result in plain English.
