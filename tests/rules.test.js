@@ -88,3 +88,18 @@ test("brand matching uses whole tokens, not substrings", () => {
   assert.equal(findBrandImpersonation("scb-verify.com")?.brand, "scb");
   assert.equal(findBrandImpersonation("micr0soft.com")?.kind, "typosquat");
 });
+
+test("brand names split by hyphens are caught", () => {
+  assert.deepEqual(findBrandImpersonation("net-fix-billing.com"), { brand: "netflix", kind: "typosquat" });
+  assert.equal(findBrandImpersonation("pay-pal-login.com")?.brand, "paypal");
+  assert.equal(findBrandImpersonation("face-book-verify.net")?.brand, "facebook");
+  assert.equal(findBrandImpersonation("micro-soft-support.org")?.brand, "microsoft");
+  assert.equal(findBrandImpersonation("amaz-on-orders.co")?.brand, "amazon");
+});
+
+test("ordinary hyphenated domains are not brand look-alikes", () => {
+  for (const host of ["net-work-solutions.com", "face-to-face.org", "pay-later.com", "amazing-race.com",
+    "open-office-tools.org", "line-cook.com", "smart-home-hub.io", "book-face.com", "web-design-studio.co"]) {
+    assert.equal(findBrandImpersonation(host), null, host);
+  }
+});

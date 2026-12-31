@@ -145,6 +145,15 @@ export function findBrandImpersonation(hostname) {
   const normTokens = tokens.map(normalizeHomoglyphs);
   const mainLabel = real.split(".")[0];
   const normMain = normalizeHomoglyphs(mainLabel);
+  // Brand names split by hyphens: net-fix-billing.com (netfix ~ netflix), pay-pal-login.com.
+  // Join 2-3 neighbouring parts of the main label and compare those too.
+  const parts = mainLabel.split("-").filter(Boolean);
+  const joined = [];
+  for (let i = 0; i < parts.length; i++) {
+    for (let n = 2; n <= 3 && i + n <= parts.length; n++) {
+      joined.push(normalizeHomoglyphs(parts.slice(i, i + n).join("")));
+    }
+  }
 
   for (const [brand, official] of Object.entries(KNOWN_BRANDS)) {
     if (official.includes(real)) continue;
@@ -162,9 +171,16 @@ export function findBrandImpersonation(hostname) {
 
     // Near-miss spelling of the main label: gooogle, paypai, amazom
     // (6+ letters only: "apply"/"apple" are one edit apart and both real words)
+    const maxEdits = brand.length >= 8 ? 2 : 1;
     if (brand.length >= 6) {
       const d = editDistance(normMain, brand);
-      if (d > 0 && d <= (brand.length >= 8 ? 2 : 1)) return { brand, kind: "typosquat" };
+      if (d > 0 && d <= maxEdits) return { brand, kind: "typosquat" };
+    }
+
+    // Hyphen-split brand: exact (pay-pal) or a near miss (net-fix), same length rules as above
+    if (brand.length >= 5 && joined.includes(brand)) return { brand, kind: "brand-in-host" };
+    if (brand.length >= 6 && joined.some(j => { const d = editDistance(j, brand); return d > 0 && d <= maxEdits; })) {
+      return { brand, kind: "typosquat" };
     }
   }
   return null;
