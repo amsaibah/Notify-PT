@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Notify-PT",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Warns you about phishing pages and suspicious Gmail emails before you enter your password or personal details.",
   "action": {
     "default_title": "Notify-PT",
