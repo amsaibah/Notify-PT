@@ -89,7 +89,7 @@ Notify-PT began as a team project for the **BU Cyber Fortress Challenge**, where
 - Areeya Buranthai
 - Phatchara Thaiyanant
 
-Since the competition, the project has been maintained and largely rewritten by **Fatematus Shaheba**. That work includes the detection engine (URL and page checks, scoring), Gmail email checks, built-in Chrome AI explanations, security hardening, tests and CI. Parts of the original popup and AI-proxy code are still in use.
+Since the competition, the project has been maintained and largely rewritten by **Fatematus Shaheba**. That work includes the detection engine (URL and page checks, scoring), Gmail email checks, built-in Chrome AI explanations, the agent skill, security hardening, tests and CI. Parts of the original popup and AI-proxy code are still in use.
 
 ## License
 
