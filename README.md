@@ -66,6 +66,18 @@ npm test   # runs the unit tests in tests/
 
 Change history and design notes: [docs/accuracy-improvements.md](docs/accuracy-improvements.md).
 
+## Agent skill
+
+Notify-PT's link and email checks are also available as an agent skill for AI agents like Claude Code, Codex and Cursor. The agent runs the checks offline and explains the result in plain English.
+
+```bash
+npm run build:skill   # creates dist/notify-pt-skill.zip (SKILL.md, one self-contained script, LICENSE)
+```
+
+- Source: `skill/SKILL.md` (the agent's instructions) and `skill/check.src.mjs` (the check script)
+- The build bundles `rules/` into one script, because skills run each script on its own
+- Try it directly: `node skill/check.src.mjs url paypa1.com` or `node skill/check.src.mjs email message.eml`
+
 ## Credits
 
 Notify-PT began as a team project for the **BU Cyber Fortress Challenge**, where it placed 1st. The original version was built by:
